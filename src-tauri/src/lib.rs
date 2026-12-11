@@ -1,3 +1,5 @@
+mod agent;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use dirs::home_dir;
 use reqwest::{Client, Method, StatusCode};
@@ -64,6 +66,12 @@ impl Drop for AppState {
 struct SavedProject {
     name: String,
     directory: String,
+    #[serde(default = "default_provider")]
+    provider: String,
+}
+
+fn default_provider() -> String {
+    "opencode".to_string()
 }
 
 fn opencode_executable() -> Result<PathBuf, String> {
@@ -316,7 +324,11 @@ fn list_saved_projects(app: AppHandle) -> Result<Vec<SavedProject>, String> {
 }
 
 #[tauri::command]
-fn save_project(app: AppHandle, directory: String) -> Result<SavedProject, String> {
+fn save_project(
+    app: AppHandle,
+    directory: String,
+    provider: Option<String>,
+) -> Result<SavedProject, String> {
     let path = PathBuf::from(directory)
         .canonicalize()
         .map_err(|error| format!("Could not open the selected project folder: {error}"))?;
@@ -330,11 +342,12 @@ fn save_project(app: AppHandle, directory: String) -> Result<SavedProject, Strin
             .unwrap_or("Project")
             .to_string(),
         directory: path.to_string_lossy().into_owned(),
+        provider: provider.unwrap_or_else(default_provider),
     };
     let mut projects = list_saved_projects(app.clone())?;
     if !projects
         .iter()
-        .any(|saved| saved.directory == project.directory)
+        .any(|saved| saved.directory == project.directory && saved.provider == project.provider)
     {
         projects.push(project.clone());
         let json = serde_json::to_string_pretty(&projects)
@@ -365,6 +378,34 @@ fn instructions_path(directory: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?;
+    fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create app data folder: {error}"))?;
+    Ok(data_dir.join("settings.json"))
+}
+
+#[tauri::command]
+fn load_settings(app: AppHandle) -> Result<Value, String> {
+    let file = settings_file(&app)?;
+    if !file.exists() {
+        return Ok(Value::Null);
+    }
+    let contents =
+        fs::read_to_string(file).map_err(|error| format!("Could not read settings: {error}"))?;
+    serde_json::from_str(&contents).map_err(|error| format!("Settings file is invalid: {error}"))
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, settings: Value) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&settings)
+        .map_err(|error| format!("Could not save settings: {error}"))?;
+    fs::write(settings_file(&app)?, json).map_err(|error| format!("Could not save settings: {error}"))
+}
+
 #[tauri::command]
 fn read_project_instructions(directory: String) -> Result<String, String> {
     let path = instructions_path(&directory)?;
@@ -391,6 +432,7 @@ fn write_project_instructions(directory: String, contents: String) -> Result<(),
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
+        .manage(agent::Agents::default())
         .invoke_handler(tauri::generate_handler![
             ensure_server,
             api_request,
@@ -398,13 +440,20 @@ pub fn run() {
             list_saved_projects,
             save_project,
             read_project_instructions,
-            write_project_instructions
+            write_project_instructions,
+            load_settings,
+            save_settings,
+            agent::agent_available,
+            agent::agent_start,
+            agent::agent_send,
+            agent::agent_stop
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenCode Accessible")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<AppState>().stop_server();
+                app.state::<agent::Agents>().stop_all();
             }
         });
 }
