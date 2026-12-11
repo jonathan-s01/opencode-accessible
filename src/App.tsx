@@ -1,85 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
+import { Transcript } from "./Transcript";
+import type { TranscriptHandle } from "./Transcript";
+import { AcpProvider, copilotAgent } from "./providers/acp";
+import { OpenCodeProvider } from "./providers/opencode";
+import { defaultSettings, emptySessionState } from "./providers/types";
+import type { Project, Provider, SessionInfo, Settings } from "./providers/types";
 
-type Project = {
-  name: string;
-  directory: string;
-};
+const regionCount = 6;
 
-type Session = {
-  id: string;
-  title?: string;
-  directory?: string;
-  location?: { directory: string };
-  time?: { created?: number; updated?: number; busy?: number };
-  model?: { id: string; providerID: string };
-  agent?: string;
-};
-
-type Agent = {
-  id: string;
-  name: string;
-  mode?: string;
-  hidden?: boolean;
-};
-
-type Model = {
-  id: string;
-  providerID: string;
-  name: string;
-  enabled?: boolean;
-  variants?: { id: string; name?: string }[];
-};
-
-type PermissionRequest = {
-  id: string;
-  action: string;
-  resources: string[];
-  message?: string;
-};
-
-type Message = {
-  info?: {
-    id?: string;
-    role?: string;
-    time?: { created?: number };
-    agent?: string;
-  };
-  id?: string;
-  type?: string;
-  time?: { created?: number };
-  agent?: string;
-  text?: string;
-  content?: Record<string, unknown>[];
-  parts?: Record<string, unknown>[];
-};
-
-type ToolCategory = "mode" | "model" | "permissions" | "instructions";
-
-const categories: { id: ToolCategory; label: string }[] = [
-  { id: "mode", label: "Mode" },
-  { id: "model", label: "Model" },
-  { id: "permissions", label: "Permissions" },
-  { id: "instructions", label: "Project instructions" },
-];
-
-function dataOf<T>(value: unknown): T {
-  if (Array.isArray(value)) return value as T;
-  if (value && typeof value === "object" && "data" in value) {
-    return (value as { data: T }).data;
-  }
-  return value as T;
-}
-
-function projectName(directory: string) {
-  return directory.split("/").filter(Boolean).at(-1) || directory;
-}
-
-function encodeDirectory(directory: string) {
-  return encodeURIComponent(directory);
+function projectKey(project: { provider: string; directory: string }) {
+  return `${project.provider}|${project.directory}`;
 }
 
 function readableTime(timestamp?: number) {
@@ -90,272 +22,211 @@ function readableTime(timestamp?: number) {
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function formatValue(value: unknown) {
-  if (typeof value === "string") return value;
-  if (value == null) return "";
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
+function sortProjects(projects: Project[]) {
+  return [...projects].sort((a, b) => a.name.localeCompare(b.name) || a.provider.localeCompare(b.provider));
 }
 
-function MessagePart({ part }: { part: Record<string, unknown> }) {
-  const type = String(part.type ?? "activity");
-  if (type === "text" && typeof part.text === "string") {
-    const html = DOMPurify.sanitize(marked.parse(part.text) as string);
-    return <div className="markdown" dangerouslySetInnerHTML={{ __html: html }} />;
-  }
-  if (type === "tool") {
-    const state = part.state as Record<string, unknown> | undefined;
-    const title = String(part.tool ?? "Tool");
-    const status = String(state?.status ?? "activity");
-    const detail = state?.title ?? state?.output ?? state?.input;
-    return (
-      <details className="activity">
-        <summary>{title} — {status}</summary>
-        {detail != null && <pre>{formatValue(detail)}</pre>}
-      </details>
-    );
-  }
-  if (type === "reasoning") {
-    return <p className="muted">Reasoning activity</p>;
-  }
-  if (type === "file" || type === "patch") {
-    const name = part.filename ?? part.file ?? part.hash;
-    return <p className="muted">{type === "file" ? "File" : "Change"}: {formatValue(name)}</p>;
-  }
-  if (type === "step-start" || type === "step-finish") return null;
-  const summary = part.message ?? part.title ?? part.name;
-  return summary == null ? null : <p className="muted">{formatValue(summary)}</p>;
-}
+const noop = () => undefined;
 
 export default function App() {
-  const [serverReady, setServerReady] = useState(false);
+  const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const providers = useMemo<Record<string, Provider>>(
+    () => ({
+      copilot: new AcpProvider(copilotAgent, () => settingsRef.current.autoApprove),
+      opencode: new OpenCodeProvider(),
+    }),
+    [],
+  );
+  const providerList = Object.values(providers);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProject, setSelectedProject] = useState("");
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [selectedSession, setSelectedSession] = useState("");
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [loadedMessageSession, setLoadedMessageSession] = useState("");
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [models, setModels] = useState<Model[]>([]);
-  const [permissions, setPermissions] = useState<PermissionRequest[]>([]);
-  const [category, setCategory] = useState<ToolCategory>("mode");
+  const [newFolderProvider, setNewFolderProvider] = useState("copilot");
+  const [category, setCategory] = useState("");
   const [instructions, setInstructions] = useState("");
   const [instructionsDirty, setInstructionsDirty] = useState(false);
   const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("Starting OpenCode…");
+  const [status, setStatus] = useState("Starting…");
   const [announcement, setAnnouncement] = useState("");
+
+  const project = projects.find((item) => projectKey(item) === selectedProject);
+  const provider = project ? providers[project.provider] : undefined;
+  const directory = project?.directory ?? "";
+
+  const subscribe = useCallback((listener: () => void) => provider?.subscribe(listener) ?? noop, [provider]);
+  const state = useSyncExternalStore(subscribe, () =>
+    provider && selectedSession ? provider.getState(selectedSession) : emptySessionState,
+  );
 
   const projectSelect = useRef<HTMLSelectElement>(null);
   const sessionSelect = useRef<HTMLSelectElement>(null);
-  const conversationRef = useRef<HTMLElement>(null);
+  const transcriptRef = useRef<TranscriptHandle>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLElement>(null);
-  const shouldFocusConversation = useRef(false);
-  const lastAnnouncedMessage = useRef("");
+  const settingsRegionRef = useRef<HTMLElement>(null);
+  const focusWhenLoaded = useRef("");
 
-  const request = useCallback(async <T,>(
-    path: string,
-    method = "GET",
-    body?: unknown,
-  ): Promise<T> => invoke<T>("api_request", { path, method, body: body ?? null }), []);
+  const categories = useMemo(
+    () => [
+      ...state.options.map((option) => ({ id: `option:${option.id}`, label: option.name })),
+      { id: "commands", label: "Commands" },
+      { id: "permissions", label: state.permissions.length ? `Permissions (${state.permissions.length})` : "Permissions" },
+      { id: "instructions", label: "Project instructions" },
+    ],
+    [state.options, state.permissions.length],
+  );
+  const activeCategory = categories.some((item) => item.id === category) ? category : categories[0].id;
 
-  const loadProjects = useCallback(async () => {
-    const [remoteResult, savedResult] = await Promise.all([
-      request<unknown>("/api/project"),
-      invoke<Project[]>("list_saved_projects"),
-    ]);
-    const remote = dataOf<Record<string, unknown>[]>(remoteResult) ?? [];
-    const merged = new Map<string, Project>();
-    for (const project of remote) {
-      const directory = String(project.canonical ?? project.directory ?? "");
-      if (directory) {
-        merged.set(directory, {
-          name: String(project.name ?? projectName(directory)),
-          directory,
-        });
+  useEffect(() => {
+    let active = true;
+    invoke<Partial<Settings>>("load_settings")
+      .then((saved) => active && setSettings({ ...defaultSettings, ...saved }))
+      .catch(() => undefined);
+    (async () => {
+      const saved = (await invoke<Project[]>("list_saved_projects").catch(() => [])) as Project[];
+      if (!active) return;
+      setProjects(sortProjects(saved));
+      setSelectedProject((current) => current || (saved[0] ? projectKey(saved[0]) : ""));
+      setStatus(saved.length ? "Ready." : "Ready. Add a folder to begin.");
+      if (await invoke<boolean>("agent_available", { command: "opencode" }).catch(() => false)) {
+        providers.opencode
+          .discoverProjects?.()
+          .then((found) => {
+            if (!active) return;
+            setProjects((current) => {
+              const map = new Map(current.map((item) => [projectKey(item), item]));
+              for (const item of found) {
+                const entry = { ...item, provider: "opencode" };
+                if (!map.has(projectKey(entry))) map.set(projectKey(entry), entry);
+              }
+              return sortProjects([...map.values()]);
+            });
+          })
+          .catch(() => undefined);
       }
-    }
-    for (const project of savedResult) {
-      merged.set(project.directory, project);
-    }
-    const next = [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
-    setProjects(next);
-    setSelectedProject((current) =>
-      current && next.some((project) => project.directory === current)
-        ? current
-        : next[0]?.directory ?? "",
-    );
-  }, [request]);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [providers]);
 
-  const loadSessions = useCallback(async (directory: string) => {
-    if (!directory) {
+  useEffect(() => {
+    if (!provider || !directory) {
       setSessions([]);
       setSelectedSession("");
       return;
     }
-    const response = await request<unknown>(
-      `/api/session?directory=${encodeDirectory(directory)}&limit=100&order=desc`,
-    );
-    const next = (dataOf<Session[]>(response) ?? []).filter((session) => session.id);
-    setSessions(next);
-    setSelectedSession((current) =>
-      current && next.some((session) => session.id === current)
-        ? current
-        : next[0]?.id ?? "",
-    );
-  }, [request]);
-
-  const loadMessages = useCallback(async (sessionId: string) => {
-    const response = await request<unknown>(
-      `/api/session/${encodeURIComponent(sessionId)}/message?limit=200&order=asc`,
-    );
-    const next = (dataOf<Message[]>(response) ?? []).filter((message) => message.info || message.id);
-    setMessages(next);
-    const latest = next.at(-1);
-    const latestId = String(latest?.info?.id ?? "");
-    if (
-      latestId &&
-      latestId !== lastAnnouncedMessage.current &&
-      (latest?.info?.role ?? latest?.type) === "assistant" &&
-      lastAnnouncedMessage.current
-    ) {
-      setAnnouncement("A new OpenCode response is available in the conversation.");
-    }
-    if (latestId) lastAnnouncedMessage.current = latestId;
-  }, [request]);
-
-  const loadToolData = useCallback(async (directory: string) => {
-    if (!directory) return;
-    const location = `location%5Bdirectory%5D=${encodeDirectory(directory)}`;
-    const [agentResult, modelResult] = await Promise.all([
-      request<unknown>(`/api/agent?${location}`),
-      request<unknown>(`/api/model?${location}`),
-    ]);
-    setAgents(dataOf<Agent[]>(agentResult) ?? []);
-    setModels((dataOf<Model[]>(modelResult) ?? []).filter((model) => model.enabled !== false));
-  }, [request]);
-
-  const loadPermissions = useCallback(async (sessionId: string) => {
-    if (!sessionId) {
-      setPermissions([]);
-      return;
-    }
-    const response = await request<unknown>(
-      `/api/session/${encodeURIComponent(sessionId)}/permission`,
-    );
-    setPermissions(dataOf<PermissionRequest[]>(response) ?? []);
-  }, [request]);
-
-  useEffect(() => {
     let active = true;
-    invoke<string>("ensure_server")
-      .then(async () => {
+    setStatus(`Loading chats from ${provider.name}…`);
+    provider
+      .listSessions(directory)
+      .then((next) => {
         if (!active) return;
-        setServerReady(true);
-        setStatus("OpenCode is connected.");
-        await loadProjects();
+        setSessions(next);
+        setSelectedSession((current) => (next.some((item) => item.id === current) ? current : next[0]?.id ?? ""));
+        setStatus(`${next.length} ${next.length === 1 ? "chat" : "chats"}.`);
       })
-      .catch((error: unknown) => {
-        if (active) setStatus(String(error));
-      });
-    return () => {
-      active = false;
-    };
-  }, [loadProjects]);
-
-  useEffect(() => {
-    if (!serverReady || !selectedProject) return;
-    let active = true;
-    setStatus("Loading chats and project settings…");
-    Promise.all([
-      loadSessions(selectedProject),
-      loadToolData(selectedProject),
-      invoke<string>("read_project_instructions", { directory: selectedProject }).then((text) => {
+      .catch((error: unknown) => active && setStatus(String(error)));
+    invoke<string>("read_project_instructions", { directory })
+      .then((text) => {
         if (active) {
           setInstructions(text);
           setInstructionsDirty(false);
         }
-      }),
-    ])
-      .then(() => active && setStatus("Project ready."))
-      .catch((error: unknown) => active && setStatus(String(error)));
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [serverReady, selectedProject, loadSessions, loadToolData]);
+  }, [provider, directory]);
 
   useEffect(() => {
-    setMessages([]);
-    setLoadedMessageSession("");
-    setPermissions([]);
-    lastAnnouncedMessage.current = "";
-    shouldFocusConversation.current = true;
-    if (!selectedSession) return;
+    if (!provider || !directory || !selectedSession) return;
     let active = true;
-    const refresh = async () => {
-      try {
-        await Promise.all([loadMessages(selectedSession), loadPermissions(selectedSession)]);
-        if (active) setLoadedMessageSession(selectedSession);
-      } catch (error) {
-        if (active) setStatus(String(error));
-      }
-    };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 1800);
+    provider.openSession(directory, selectedSession).catch((error: unknown) => active && setStatus(String(error)));
     return () => {
       active = false;
-      window.clearInterval(timer);
+      provider.closeSession(selectedSession);
     };
-  }, [selectedSession, loadMessages, loadPermissions]);
+  }, [provider, directory, selectedSession]);
 
   useEffect(() => {
-    if (!shouldFocusConversation.current || loadedMessageSession !== selectedSession) return;
-    const target = conversationRef.current?.querySelector<HTMLElement>(".message:last-child h3");
-    if (target) {
-      target.focus();
-      target.scrollIntoView({ block: "start" });
-      shouldFocusConversation.current = false;
-    } else if (selectedSession) {
-      conversationRef.current?.focus();
-      shouldFocusConversation.current = false;
+    if (state.loaded && focusWhenLoaded.current === selectedSession) {
+      focusWhenLoaded.current = "";
+      transcriptRef.current?.focusLatest();
     }
-  }, [messages, selectedSession, loadedMessageSession]);
+  }, [state.loaded, selectedSession]);
+
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    if (state.busy !== wasBusy.current) {
+      setAnnouncement(state.busy ? "Reply started." : "Reply done.");
+      wasBusy.current = state.busy;
+    }
+  }, [state.busy]);
+
+  const lastPermissionCount = useRef(0);
+  useEffect(() => {
+    if (state.permissions.length > lastPermissionCount.current) {
+      setAnnouncement(`Permission needed: ${state.permissions.at(-1)?.title}. Open Tools, Permissions to answer.`);
+    }
+    lastPermissionCount.current = state.permissions.length;
+  }, [state.permissions]);
+
+  const stop = useCallback(() => {
+    if (provider && selectedSession && state.busy && provider.supportsCancel) {
+      void provider.cancel(selectedSession);
+      setStatus("Stopping…");
+    }
+  }, [provider, selectedSession, state.busy]);
 
   useEffect(() => {
     let rightOptionDown = false;
+    const isRightOption = (event: globalThis.KeyboardEvent) =>
+      event.code === "AltRight" || (event.key === "Alt" && event.location === 2);
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.code === "AltRight" || (event.key === "Alt" && event.location === 2)) {
+      if (isRightOption(event)) {
         rightOptionDown = true;
         return;
       }
-      if (rightOptionDown && event.altKey && /^Digit[1-5]$/.test(event.code)) {
+      if ((event.metaKey || event.ctrlKey) && event.code === "Period") {
         event.preventDefault();
-        event.stopPropagation();
-        const key = Number(event.code.slice(-1));
-        if (key === 1) projectSelect.current?.focus();
-        if (key === 2) sessionSelect.current?.focus();
-        if (key === 3) {
-          const latest = conversationRef.current?.querySelector<HTMLElement>(".message:last-child h3");
-          (latest ?? conversationRef.current)?.focus();
-          (latest ?? conversationRef.current)?.scrollIntoView({ block: "start" });
-        }
-        if (key === 4) composerRef.current?.focus();
-        if (key === 5) {
-          toolsRef.current
-            ?.querySelector<HTMLElement>(`[role="tab"][data-category="${category}"]`)
-            ?.focus();
-        }
+        stop();
+        return;
+      }
+      const match = /^Digit([1-9])$/.exec(event.code);
+      if (!rightOptionDown || !event.altKey || !match || Number(match[1]) > regionCount) return;
+      event.preventDefault();
+      event.stopPropagation();
+      switch (Number(match[1])) {
+        case 1:
+          projectSelect.current?.focus();
+          break;
+        case 2:
+          sessionSelect.current?.focus();
+          break;
+        case 3:
+          transcriptRef.current?.focusLatest();
+          break;
+        case 4:
+          composerRef.current?.focus();
+          break;
+        case 5:
+          toolsRef.current?.querySelector<HTMLElement>('[role="tab"][tabindex="0"]')?.focus();
+          break;
+        case 6:
+          settingsRegionRef.current?.querySelector<HTMLElement>("input")?.focus();
+          break;
       }
     };
     const onKeyUp = (event: globalThis.KeyboardEvent) => {
-      if (event.code === "AltRight" || (event.key === "Alt" && event.location === 2)) {
-        rightOptionDown = false;
-      }
+      if (isRightOption(event)) rightOptionDown = false;
     };
     const onBlur = () => {
       rightOptionDown = false;
@@ -368,139 +239,89 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [category]);
+  }, [stop]);
 
-  const activeSession = sessions.find((session) => session.id === selectedSession);
+  function changeSettings(change: Partial<Settings>) {
+    const next = { ...settings, ...change };
+    setSettings(next);
+    invoke("save_settings", { settings: next }).catch((error: unknown) => setStatus(String(error)));
+  }
+
+  function addSession(session: SessionInfo) {
+    focusWhenLoaded.current = session.id;
+    setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
+    setSelectedSession(session.id);
+  }
 
   async function addProject() {
     try {
-      const directory = await invoke<string | null>("select_folder");
-      if (!directory) return;
-      const saved = await invoke<Project>("save_project", { directory });
-      setProjects((current) =>
-        [...current.filter((project) => project.directory !== saved.directory), saved].sort(
-          (a, b) => a.name.localeCompare(b.name),
-        ),
-      );
-      setSelectedProject(saved.directory);
-      setStatus("Project folder saved. Creating its first chat…");
-      const created = await request<unknown>("/api/session", "POST", {
-        location: { directory: saved.directory },
-        title: "New chat",
-      });
-      const session = dataOf<Session>(created);
-      if (session?.id) {
-        setSessions((current) => [session, ...current]);
-        setSelectedSession(session.id);
-        setStatus(`${saved.name} added. Its first chat is ready.`);
-      } else {
-        setStatus(`${saved.name} saved as a project, but OpenCode did not return a chat.`);
-      }
+      const picked = await invoke<string | null>("select_folder");
+      if (!picked) return;
+      const saved = await invoke<Project>("save_project", { directory: picked, provider: newFolderProvider });
+      const target = providers[saved.provider];
+      setProjects((current) => sortProjects([...current.filter((item) => projectKey(item) !== projectKey(saved)), saved]));
+      setSelectedProject(projectKey(saved));
+      setStatus(`${saved.name} added. Creating its first chat…`);
+      await target.connect();
+      addSession(await target.createSession(saved.directory));
+      setStatus(`${saved.name} added with its first chat.`);
     } catch (error) {
       setStatus(String(error));
     }
   }
 
   async function createChat() {
-    if (!selectedProject) return;
-    setBusy(true);
+    if (!provider || !directory) return;
     try {
-      const created = await request<unknown>("/api/session", "POST", {
-        location: { directory: selectedProject },
-        title: "New chat",
-      });
-      const session = dataOf<Session>(created);
-      if (!session?.id) throw new Error("OpenCode did not return the new chat.");
-      setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
-      setSelectedSession(session.id);
+      addSession(await provider.createSession(directory));
       setStatus("New chat created.");
     } catch (error) {
       setStatus(String(error));
-    } finally {
-      setBusy(false);
     }
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !selectedSession || busy) return;
-    setBusy(true);
+    if (!text || !provider || !selectedSession || state.busy) return;
+    setDraft("");
     try {
-      await request(
-        `/api/session/${encodeURIComponent(selectedSession)}/prompt`,
-        "POST",
-        { text },
-      );
-      setDraft("");
-      setAnnouncement("Message sent. OpenCode is working.");
-      setStatus("Message sent. Waiting for OpenCode…");
-      await loadMessages(selectedSession);
+      await provider.send(directory, selectedSession, text);
     } catch (error) {
+      setDraft((current) => current || text);
       setStatus(String(error));
-    } finally {
-      setBusy(false);
     }
   }
 
-  async function changeAgent(agentId: string) {
-    if (!selectedSession) return;
+  async function chooseOption(optionId: string, value: string, name: string) {
+    if (!provider || !selectedSession) return;
     try {
-      await request(`/api/session/${encodeURIComponent(selectedSession)}/agent`, "POST", {
-        agent: agentId,
-      });
-      setSessions((current) =>
-        current.map((session) =>
-          session.id === selectedSession ? { ...session, agent: agentId } : session,
-        ),
-      );
-      setStatus(`Mode changed to ${agents.find((agent) => agent.id === agentId)?.name ?? agentId}.`);
+      await provider.setOption(selectedSession, optionId, value);
+      setStatus(`${name} selected.`);
     } catch (error) {
       setStatus(String(error));
     }
   }
 
-  async function changeModel(model: Model) {
-    if (!selectedSession) return;
+  async function answerPermission(permissionId: string, choiceId: string, name: string) {
+    if (!provider || !selectedSession) return;
     try {
-      await request(`/api/session/${encodeURIComponent(selectedSession)}/model`, "POST", {
-        model: { id: model.id, providerID: model.providerID },
-      });
-      setSessions((current) =>
-        current.map((session) =>
-          session.id === selectedSession
-            ? { ...session, model: { id: model.id, providerID: model.providerID } }
-            : session,
-        ),
-      );
-      setStatus(`Model changed to ${model.name}.`);
+      await provider.respondPermission(selectedSession, permissionId, choiceId);
+      setStatus(`${name}.`);
     } catch (error) {
       setStatus(String(error));
     }
   }
 
-  async function respondToPermission(permission: PermissionRequest, decision: "once" | "always" | "reject") {
-    if (!selectedSession) return;
-    try {
-      await request(
-        `/api/session/${encodeURIComponent(selectedSession)}/permission/${encodeURIComponent(permission.id)}/reply`,
-        "POST",
-        { decision },
-      );
-      setStatus(`Permission ${decision === "reject" ? "rejected" : `approved ${decision === "always" ? "always" : "once"}`}.`);
-      await loadPermissions(selectedSession);
-    } catch (error) {
-      setStatus(String(error));
-    }
+  function insertCommand(name: string) {
+    setDraft((current) => (current.trim() ? current : `/${name} `));
+    composerRef.current?.focus();
   }
 
   async function saveInstructions() {
-    if (!selectedProject) return;
+    if (!directory) return;
     try {
-      await invoke("write_project_instructions", {
-        directory: selectedProject,
-        contents: instructions,
-      });
+      await invoke("write_project_instructions", { directory, contents: instructions });
       setInstructionsDirty(false);
       setStatus("Project instructions saved to AGENTS.md.");
     } catch (error) {
@@ -508,33 +329,10 @@ export default function App() {
     }
   }
 
-  async function retryConnection() {
-    setStatus("Connecting to OpenCode…");
-    try {
-      await invoke<string>("ensure_server");
-      setServerReady(true);
-      await loadProjects();
-      setStatus("OpenCode is connected.");
-    } catch (error) {
-      setStatus(String(error));
-    }
-  }
-
-  async function refreshProjects() {
-    try {
-      await loadProjects();
-      setStatus("Project list refreshed.");
-    } catch (error) {
-      setStatus(String(error));
-    }
-  }
-
-  function chooseCategory(next: ToolCategory) {
+  function chooseCategory(next: string) {
     setCategory(next);
     window.requestAnimationFrame(() => {
-      toolsRef.current
-        ?.querySelector<HTMLElement>(`[role="tab"][data-category="${next}"]`)
-        ?.focus();
+      toolsRef.current?.querySelector<HTMLElement>(`[role="tab"][data-category="${CSS.escape(next)}"]`)?.focus();
     });
   }
 
@@ -545,25 +343,20 @@ export default function App() {
       return;
     }
     const target = event.target as HTMLElement;
-    const editingText = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
-    if (
-      (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
-      !editingText
-    ) {
+    const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+    if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !editing) {
       event.preventDefault();
-      const currentIndex = categories.findIndex((item) => item.id === category);
+      const index = categories.findIndex((item) => item.id === activeCategory);
       const delta = event.key === "ArrowRight" ? 1 : -1;
-      const next = categories[(currentIndex + delta + categories.length) % categories.length];
-      chooseCategory(next.id);
+      chooseCategory(categories[(index + delta + categories.length) % categories.length].id);
       return;
     }
-    if (
-      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
-      !["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
-    ) {
-      const items = [...(toolsRef.current?.querySelectorAll<HTMLElement>(
-        '[role="tabpanel"] button:not(:disabled), [role="tabpanel"] textarea:not(:disabled)',
-      ) ?? [])];
+    if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !editing) {
+      const items = [
+        ...(toolsRef.current?.querySelectorAll<HTMLElement>(
+          '[role="tabpanel"] button:not(:disabled), [role="tabpanel"] textarea:not(:disabled)',
+        ) ?? []),
+      ];
       const current = items.indexOf(target);
       if (items.length && current !== -1) {
         event.preventDefault();
@@ -573,32 +366,20 @@ export default function App() {
     }
   }
 
-  const visibleAgents = agents.filter(
-    (agent) => !agent.hidden && (agent.mode === "primary" || agent.mode === "all"),
-  );
-  const currentAgent = activeSession?.agent ?? "";
-  const currentModel = activeSession?.model;
+  const providerName = provider?.name ?? "Agent";
+  const activeOption = state.options.find((option) => `option:${option.id}` === activeCategory);
 
   return (
     <main className="app-shell">
       <header className="topbar">
         <div>
-          <h1>OpenCode Accessible</h1>
-          <p>Local OpenCode, with keyboard and screen-reader-friendly controls</p>
+          <h1>Accessible Agent Chat</h1>
+          <p>GitHub Copilot and OpenCode, with keyboard and screen-reader-friendly controls</p>
         </div>
-        <p className="connection" aria-label="OpenCode connection status">
-          <span className={serverReady ? "status-dot connected" : "status-dot"} aria-hidden="true" />
-          {serverReady ? "Connected" : "Connecting"}
-        </p>
-        {!serverReady && (
-          <button type="button" className="secondary-button" onClick={() => void retryConnection()}>
-            Retry connection
-          </button>
-        )}
       </header>
 
       <p className="shortcut-help">
-        Right Option + 1–5 moves to Projects, Chats, Conversation, Message, and Tools.
+        Right Option + 1–6 moves to Projects, Chats, Conversation, Message, Tools, and Settings. Command or Control + Period stops a running reply.
       </p>
 
       <div className="workspace">
@@ -610,6 +391,16 @@ export default function App() {
                 Add folder…
               </button>
             </div>
+            <label htmlFor="new-folder-provider" className="help-text">Agent for new folders</label>
+            <select
+              id="new-folder-provider"
+              value={newFolderProvider}
+              onChange={(event) => setNewFolderProvider(event.target.value)}
+            >
+              {providerList.map((item) => (
+                <option key={item.id} value={item.id}>{item.name}</option>
+              ))}
+            </select>
             <label className="visually-hidden" htmlFor="project-list">Projects</label>
             <select
               ref={projectSelect}
@@ -617,33 +408,20 @@ export default function App() {
               size={Math.max(3, Math.min(7, projects.length || 3))}
               value={selectedProject}
               onChange={(event) => setSelectedProject(event.target.value)}
-              aria-describedby="project-help"
             >
               {projects.length === 0 && <option value="">No projects yet</option>}
-              {projects.map((project) => (
-                <option
-                  key={project.directory}
-                  value={project.directory}
-                  aria-label={`${project.name}, ${project.directory}`}
-                >
-                  {project.name}
+              {projects.map((item) => (
+                <option key={projectKey(item)} value={projectKey(item)} aria-label={`${item.name}, ${providers[item.provider]?.name ?? item.provider}, ${item.directory}`}>
+                  {item.name} — {providers[item.provider]?.name ?? item.provider}
                 </option>
               ))}
             </select>
-            <p id="project-help" className="help-text">
-              Add a folder to save it in this app and create its first OpenCode chat.
-            </p>
           </section>
 
           <section aria-labelledby="chats-heading" className="chat-navigation">
             <div className="section-title">
               <h2 id="chats-heading">2. Chats</h2>
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={createChat}
-                disabled={!selectedProject || !serverReady || busy}
-              >
+              <button type="button" className="secondary-button" onClick={createChat} disabled={!project}>
                 New chat
               </button>
             </div>
@@ -654,75 +432,54 @@ export default function App() {
               size={Math.max(5, Math.min(10, sessions.length || 5))}
               value={selectedSession}
               onChange={(event) => setSelectedSession(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && selectedSession) {
+                  event.preventDefault();
+                  if (state.loaded) transcriptRef.current?.focusLatest();
+                  else focusWhenLoaded.current = selectedSession;
+                }
+              }}
               disabled={!sessions.length}
             >
               {sessions.length === 0 && <option value="">No chats in this project</option>}
-              {sessions.map((session) => (
-                <option key={session.id} value={session.id}>
-                  {session.title || "Untitled chat"}{session.time?.updated ? ` — ${readableTime(session.time.updated)}` : ""}
+              {sessions.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.title}{item.updated ? ` — ${readableTime(item.updated)}` : ""}
                 </option>
               ))}
             </select>
+            <p className="help-text">Arrow keys choose a chat. Enter opens it in the conversation.</p>
           </section>
-          <p className="help-text navigation-tip">
-            Use Right Option + 1 or 2 to focus either list. Use arrow keys to choose.
-          </p>
         </aside>
 
         <div className="main-column">
-          <section
-            className="conversation-panel"
-            aria-labelledby="conversation-heading"
-            ref={conversationRef}
-            tabIndex={-1}
-          >
+          <section className="conversation-panel" aria-labelledby="conversation-heading">
             <div className="conversation-header">
               <div>
                 <h2 id="conversation-heading">3. Conversation</h2>
                 <p className="help-text">
-                  {activeSession?.title ?? (selectedSession ? "OpenCode chat" : "Choose or create a chat")}
+                  {sessions.find((item) => item.id === selectedSession)?.title ?? "Choose or create a chat"}
+                  {state.usage ? ` — context ${Math.round((state.usage.used / state.usage.size) * 100)}% used` : ""}
                 </p>
               </div>
-              <button type="button" className="secondary-button" onClick={() => void refreshProjects()}>
-                Refresh projects
-              </button>
             </div>
-            <div className="conversation-content" aria-label="Conversation messages">
-              {!selectedSession && (
-                <p className="empty-state">
-                  Choose a project and chat, or create a new chat to begin.
-                </p>
+            <div className="conversation-content">
+              {!selectedSession ? (
+                <p className="empty-state">Choose a project and chat, or create a new chat to begin.</p>
+              ) : (
+                <>
+                  <Transcript ref={transcriptRef} messages={state.messages} providerName={providerName} settings={settings} />
+                  {state.messages.length === 0 && state.loaded && (
+                    <p className="empty-state">This chat is empty. Write a message below to start.</p>
+                  )}
+                </>
               )}
-              {selectedSession && messages.length === 0 && (
-                <p className="empty-state">This chat is empty. Write a message below to start.</p>
-              )}
-              {messages.map((message, index) => {
-                const messageType = message.info?.role ?? message.type;
-                const role = messageType === "user" ? "You" : "OpenCode";
-                const timestamp = readableTime(message.info?.time?.created ?? message.time?.created);
-                const key = message.info?.id ?? message.id ?? `message-${index}`;
-                const parts = message.parts ?? message.content ?? [];
-                return (
-                  <article className={`message ${messageType === "user" ? "user-message" : "assistant-message"}`} key={key}>
-                    <h3 tabIndex={-1}>
-                      {role}{message.info?.agent ?? message.agent ? ` — ${message.info?.agent ?? message.agent}` : ""}
-                      {timestamp && <span className="message-time">, {timestamp}</span>}
-                    </h3>
-                    <div className="message-body">
-                      {message.text && <MessagePart part={{ type: "text", text: message.text }} />}
-                      {parts.map((part, partIndex) => (
-                        <MessagePart key={String(part.id ?? partIndex)} part={part} />
-                      ))}
-                    </div>
-                  </article>
-                );
-              })}
             </div>
           </section>
 
-          <form className="composer" onSubmit={(event) => void sendMessage(event)}>
+          <form className="composer" onSubmit={(event) => void sendMessage(event)} aria-labelledby="composer-heading">
             <label htmlFor="message-draft">
-              <span className="composer-heading">4. Message</span>
+              <span className="composer-heading" id="composer-heading">4. Message</span>
               <span className="help-text">Enter sends. Shift + Enter adds a new line.</span>
             </label>
             <textarea
@@ -731,28 +488,35 @@ export default function App() {
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
                 }
               }}
-              placeholder="Write a message to OpenCode…"
+              placeholder={`Write a message to ${providerName}…`}
               rows={3}
-              disabled={!selectedSession || !serverReady}
+              disabled={!selectedSession}
             />
             <div className="composer-actions">
-              <span className="help-text">Your OpenCode permission rules remain in effect.</span>
-              <button type="submit" disabled={!selectedSession || !draft.trim() || busy}>
-                {busy ? "Working…" : "Send message"}
-              </button>
+              <span className="help-text">
+                {settings.autoApprove ? "Auto-approve is on: tool requests are approved automatically." : "Auto-approve is off: you will be asked before tools run."}
+              </span>
+              <div>
+                {state.busy && provider?.supportsCancel && (
+                  <button type="button" className="danger-button" onClick={stop}>Stop</button>
+                )}{" "}
+                <button type="submit" disabled={!selectedSession || !draft.trim() || state.busy}>
+                  {state.busy ? "Working…" : "Send message"}
+                </button>
+              </div>
             </div>
           </form>
 
           <section className="tools-panel" aria-labelledby="tools-heading" ref={toolsRef} onKeyDown={onToolsKeyDown}>
             <div className="tools-header">
               <h2 id="tools-heading">
-                <button ref={toolsButtonRef} type="button" className="tools-toggle" onClick={() => chooseCategory(category)}>
-                  5. Tools and settings
+                <button ref={toolsButtonRef} type="button" className="tools-toggle" onClick={() => chooseCategory(activeCategory)}>
+                  5. Tools
                 </button>
               </h2>
               <p className="help-text">Left/right changes category; up/down moves between actions; Enter activates; Escape returns here.</p>
@@ -764,9 +528,9 @@ export default function App() {
                   type="button"
                   role="tab"
                   id={`tab-${item.id}`}
-                  aria-selected={category === item.id}
-                  aria-controls={`panel-${item.id}`}
-                  tabIndex={category === item.id ? 0 : -1}
+                  aria-selected={activeCategory === item.id}
+                  aria-controls="tools-panel-content"
+                  tabIndex={activeCategory === item.id ? 0 : -1}
                   data-category={item.id}
                   onClick={() => setCategory(item.id)}
                 >
@@ -774,79 +538,73 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <section
-              id={`panel-${category}`}
-              role="tabpanel"
-              aria-labelledby={`tab-${category}`}
-              tabIndex={-1}
-              className="tool-content"
-            >
-              {category === "mode" && (
-                <div className="choice-list" aria-label="Available modes">
-                  {visibleAgents.length === 0 && <p className="help-text">No modes are available for this project.</p>}
-                  {visibleAgents.map((agent) => (
-                    <button
-                      type="button"
-                      key={agent.id}
-                      className="choice-button"
-                      aria-pressed={currentAgent === agent.id}
-                      disabled={!selectedSession}
-                      onClick={() => void changeAgent(agent.id)}
-                    >
-                      <span>{agent.name}</span>
-                      {currentAgent === agent.id && <span className="selected-label">Current</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {category === "model" && (
-                <div className="choice-list" aria-label="Available models">
-                  {models.length === 0 && <p className="help-text">No models are available. Check your OpenCode provider setup.</p>}
-                  {models.map((model) => {
-                    const selected = currentModel?.id === model.id && currentModel.providerID === model.providerID;
+            <section id="tools-panel-content" role="tabpanel" aria-labelledby={`tab-${activeCategory}`} tabIndex={-1} className="tool-content">
+              {activeOption && (
+                <div className="choice-list" aria-label={activeOption.name}>
+                  {activeOption.description && <p className="help-text">{activeOption.description}</p>}
+                  {activeOption.choices.map((choice) => {
+                    const selected = activeOption.value === choice.value;
                     return (
                       <button
                         type="button"
-                        key={`${model.providerID}/${model.id}`}
+                        key={choice.value}
                         className="choice-button"
                         aria-pressed={selected}
-                        disabled={!selectedSession}
-                        onClick={() => void changeModel(model)}
+                        onClick={() => void chooseOption(activeOption.id, choice.value, choice.name)}
                       >
-                        <span>{model.name}</span>
-                        <span className="help-text">{model.providerID}{selected ? " — Current" : ""}</span>
+                        <span>{choice.name}</span>
+                        {(choice.description || selected) && (
+                          <span className="help-text">{[choice.description, selected ? "Current" : ""].filter(Boolean).join(" — ")}</span>
+                        )}
                       </button>
                     );
                   })}
                 </div>
               )}
-              {category === "permissions" && (
-                <div className="permission-list" aria-label="OpenCode permission requests">
-                  {!selectedSession && <p className="help-text">Choose a chat to see its pending requests.</p>}
-                  {selectedSession && permissions.length === 0 && (
-                    <p className="help-text">No pending permission requests. OpenCode will ask before protected actions.</p>
+              {activeCategory === "commands" && (
+                <div className="choice-list" aria-label="Slash commands">
+                  {state.commands.length === 0 && (
+                    <p className="help-text">No slash commands are available for this chat.</p>
                   )}
-                  {permissions.map((permission) => (
+                  {state.commands.map((command) => (
+                    <button type="button" key={command.name} className="choice-button" onClick={() => insertCommand(command.name)}>
+                      <span>/{command.name}{command.hint ? ` ${command.hint}` : ""}</span>
+                      <span className="help-text">{command.description}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {activeCategory === "permissions" && (
+                <div className="permission-list" aria-label="Permission requests">
+                  {state.permissions.length === 0 && (
+                    <p className="help-text">No pending permission requests.</p>
+                  )}
+                  {state.permissions.map((permission) => (
                     <article className="permission-card" key={permission.id}>
-                      <h3>Permission needed: {permission.action}</h3>
-                      {permission.message && <p>{permission.message}</p>}
-                      <ul>{permission.resources.map((resource) => <li key={resource}>{resource}</li>)}</ul>
+                      <h3>Permission needed: {permission.title}</h3>
+                      {permission.detail && <p>{permission.detail}</p>}
                       <div className="permission-actions">
-                        <button type="button" onClick={() => void respondToPermission(permission, "once")}>Allow once</button>
-                        <button type="button" className="secondary-button" onClick={() => void respondToPermission(permission, "always")}>Always allow</button>
-                        <button type="button" className="danger-button" onClick={() => void respondToPermission(permission, "reject")}>Reject</button>
+                        {permission.choices.map((choice) => (
+                          <button
+                            type="button"
+                            key={choice.id}
+                            className={choice.kind.startsWith("reject") ? "danger-button" : choice.kind === "allow_always" ? "secondary-button" : undefined}
+                            onClick={() => void answerPermission(permission.id, choice.id, choice.name)}
+                          >
+                            {choice.name}
+                          </button>
+                        ))}
                       </div>
                     </article>
                   ))}
                 </div>
               )}
-              {category === "instructions" && (
+              {activeCategory === "instructions" && (
                 <div className="instructions-editor">
                   <p className="help-text">
-                    These instructions are saved only in the selected project’s <code>AGENTS.md</code>.
-                    They are not written to your global OpenCode configuration.
+                    Saved only in the selected project’s <code>AGENTS.md</code>, which both Copilot and OpenCode read.
                   </p>
-                  <label htmlFor="project-instructions">Project-specific OpenCode instructions</label>
+                  <label htmlFor="project-instructions">Project-specific instructions</label>
                   <textarea
                     id="project-instructions"
                     value={instructions}
@@ -855,21 +613,39 @@ export default function App() {
                       setInstructionsDirty(true);
                     }}
                     rows={5}
-                    disabled={!selectedProject}
+                    disabled={!project}
                   />
-                  <button type="button" onClick={() => void saveInstructions()} disabled={!selectedProject || !instructionsDirty}>
+                  <button type="button" onClick={() => void saveInstructions()} disabled={!project || !instructionsDirty}>
                     Save AGENTS.md
                   </button>
                 </div>
               )}
             </section>
           </section>
+
+          <section className="tools-panel" aria-labelledby="settings-heading" ref={settingsRegionRef}>
+            <h2 id="settings-heading">6. Settings</h2>
+            <div className="settings-list">
+              <label>
+                <input type="checkbox" checked={settings.autoApprove} onChange={(event) => changeSettings({ autoApprove: event.target.checked })} />
+                Auto-approve tool requests (GitHub Copilot)
+              </label>
+              <label>
+                <input type="checkbox" checked={settings.showThoughts} onChange={(event) => changeSettings({ showThoughts: event.target.checked })} />
+                Show the agent’s thinking in the conversation
+              </label>
+              <label>
+                <input type="checkbox" checked={settings.showToolDetails} onChange={(event) => changeSettings({ showToolDetails: event.target.checked })} />
+                Show tool input and output in the conversation
+              </label>
+            </div>
+          </section>
         </div>
       </div>
 
       <footer className="statusbar">
         <p role="status" aria-live="polite">{status}</p>
-        <p className="visually-hidden" aria-live="polite">{announcement}</p>
+        <p className="visually-hidden" role="status" aria-live="polite">{announcement}</p>
       </footer>
     </main>
   );
