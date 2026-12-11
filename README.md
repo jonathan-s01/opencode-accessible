@@ -1,10 +1,16 @@
 # OpenCode Accessible
 
-A macOS desktop interface for an existing local OpenCode installation, built with Tauri 2, Rust, React, and TypeScript.
+A desktop interface for coding agents, built with Tauri 2, Rust, React, and TypeScript. It supports:
+
+- **GitHub Copilot** through the Copilot CLI's Agent Client Protocol mode (`copilot --acp`). It uses your existing `copilot login`.
+- **OpenCode** through its local server.
+- Any other ACP agent can be added as a command plus arguments in `src/providers/acp.ts`.
+
+Each project folder is tied to one agent, chosen when the folder is added.
 
 ## Run
 
-Requirements: macOS, Node.js, Rust, and OpenCode on `PATH` (or installed in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.opencode/bin`, or `~/.bun/bin`).
+Requirements: Node.js, Rust, the Copilot CLI (`copilot`) and/or OpenCode on `PATH` (or installed in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.opencode/bin`, or `~/.bun/bin`).
 
 ```sh
 npm install
@@ -23,6 +29,6 @@ The `.app` bundle is written under `src-tauri/target/release/bundle/macos/`.
 
 ## Keyboard and VoiceOver
 
-Right Option + 1–5 focuses Projects, Chats, Conversation, Message, and Tools while this app is focused. In Tools, Left/Right moves between categories, Up/Down moves between available actions, Enter activates the focused control, and Escape returns to the Tools heading. The conversation uses heading-structured messages and sanitized Markdown. Permission requests are shown as explicit allow-once, always-allow, or reject actions; none are pre-approved.
+Right Option + 1–6 focuses Projects, Chats, Conversation, Message, Tools, and Settings while this app is focused. Command or Control + Period stops a running reply. The conversation is a read-only text editor: arrow keys move a caret, Shift+arrows select, and Command/Control+C copies. In Tools, Left/Right moves between categories, Up/Down moves between available actions, Enter activates the focused control, and Escape returns to the Tools heading. The conversation uses heading-structured messages and sanitized Markdown. Tools lists every Copilot option (mode, model, reasoning effort, permissions), slash commands, and permission requests. Copilot tool requests are auto-approved by default; turn that off in Settings to be asked instead.
 
 Project instructions are read from and saved only to that project's `AGENTS.md`. VoiceOver interaction and the Right Option key chord still need manual verification on a Mac.

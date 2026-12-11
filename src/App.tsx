@@ -76,7 +76,7 @@ export default function App() {
     () => [
       ...state.options.map((option) => ({ id: `option:${option.id}`, label: option.name })),
       { id: "commands", label: "Commands" },
-      { id: "permissions", label: state.permissions.length ? `Permissions (${state.permissions.length})` : "Permissions" },
+      { id: "permissions", label: state.permissions.length ? `Permission requests (${state.permissions.length})` : "Permission requests" },
       { id: "instructions", label: "Project instructions" },
     ],
     [state.options, state.permissions.length],
@@ -174,7 +174,7 @@ export default function App() {
   const lastPermissionCount = useRef(0);
   useEffect(() => {
     if (state.permissions.length > lastPermissionCount.current) {
-      setAnnouncement(`Permission needed: ${state.permissions.at(-1)?.title}. Open Tools, Permissions to answer.`);
+      setAnnouncement(`Permission needed: ${state.permissions.at(-1)?.title}. Open Tools, Permission requests to answer.`);
     }
     lastPermissionCount.current = state.permissions.length;
   }, [state.permissions]);
