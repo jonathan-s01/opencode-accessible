@@ -1,0 +1,456 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use dirs::home_dir;
+use reqwest::{Client, Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
+
+struct AppState {
+    child: Mutex<Option<Child>>,
+    server_url: Mutex<Option<String>>,
+    server_password: Mutex<Option<String>>,
+    client: Client,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            child: Mutex::new(None),
+            server_url: Mutex::new(None),
+            server_password: Mutex::new(None),
+            client: Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("valid HTTP client configuration"),
+        }
+    }
+
+    fn stop_server(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(mut child) = child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut url) = self.server_url.lock() {
+            *url = None;
+        }
+        if let Ok(mut password) = self.server_password.lock() {
+            *password = None;
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.stop_server();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedProject {
+    name: String,
+    directory: String,
+}
+
+fn opencode_executable() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("PATH") {
+        for directory in env::split_paths(&path) {
+            let candidate = directory.join("opencode");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin/opencode"),
+        PathBuf::from("/usr/local/bin/opencode"),
+    ];
+    if let Some(home) = home_dir() {
+        candidates.extend([
+            home.join(".opencode/bin/opencode"),
+            home.join(".bun/bin/opencode"),
+            home.join(".local/bin/opencode"),
+        ]);
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "OpenCode was not found. Install it or make the `opencode` command available on PATH, then reopen this app.".to_string()
+        })
+}
+
+fn valid_api_path(path: &str) -> bool {
+    path.starts_with("/api/")
+        && !path.contains("..")
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+}
+
+fn server_is_ready(port: u16, password: &str) -> bool {
+    let address = format!("127.0.0.1:{port}")
+        .parse()
+        .expect("valid loopback address");
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let credential = BASE64.encode(format!("opencode:{password}"));
+    let request = format!(
+        "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Basic {credential}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut status = String::new();
+    BufReader::new(stream)
+        .read_line(&mut status)
+        .is_ok_and(|_| status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200"))
+}
+
+fn start_server(state: &AppState) -> Result<String, String> {
+    let mut child_slot = state
+        .child
+        .lock()
+        .map_err(|_| "OpenCode server state is unavailable.".to_string())?;
+    let mut url_slot = state
+        .server_url
+        .lock()
+        .map_err(|_| "OpenCode server state is unavailable.".to_string())?;
+    let mut password_slot = state
+        .server_password
+        .lock()
+        .map_err(|_| "OpenCode server state is unavailable.".to_string())?;
+
+    if let Some(child) = child_slot.as_mut() {
+        if child
+            .try_wait()
+            .map_err(|error| format!("Could not check the OpenCode server: {error}"))?
+            .is_none()
+        {
+            if let Some(url) = url_slot.as_ref() {
+                return Ok(url.clone());
+            }
+        } else {
+            *child_slot = None;
+            *url_slot = None;
+            *password_slot = None;
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| format!("Could not reserve a local port for OpenCode: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("Could not read the local server port: {error}"))?
+        .port();
+    drop(listener);
+
+    let executable = opencode_executable()?;
+    let password = Uuid::new_v4().to_string();
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "serve",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--log-level",
+            "warn",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("OPENCODE_PASSWORD", &password);
+    if let Some(home) = home_dir() {
+        command.current_dir(home);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start OpenCode: {error}"))?;
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if server_is_ready(port, &password) {
+            *url_slot = Some(base_url.clone());
+            *password_slot = Some(password);
+            *child_slot = Some(child);
+            return Ok(base_url);
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("Could not check the OpenCode server: {error}"))?
+        {
+            return Err(format!(
+                "OpenCode stopped while starting (exit status {status}). Check that your OpenCode installation works from Terminal."
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(
+                "OpenCode did not become ready within 15 seconds. Check your OpenCode installation and try again."
+                    .to_string(),
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[tauri::command]
+fn ensure_server(state: State<'_, AppState>) -> Result<String, String> {
+    start_server(&state)
+}
+
+#[tauri::command]
+async fn api_request(
+    state: State<'_, AppState>,
+    path: String,
+    method: String,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    if !valid_api_path(&path) {
+        return Err("The requested OpenCode API path is not allowed.".to_string());
+    }
+    let method = match method.as_str() {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        _ => return Err("The requested HTTP method is not supported.".to_string()),
+    };
+    let base_url = start_server(&state)?;
+    let url = format!("{base_url}{path}");
+    let mut request = state.client.request(method, url);
+    let password = state
+        .server_password
+        .lock()
+        .map_err(|_| "OpenCode server state is unavailable.".to_string())?
+        .clone()
+        .ok_or_else(|| {
+            "OpenCode server authentication is unavailable. Try reconnecting.".to_string()
+        })?;
+    request = request.basic_auth("opencode", Some(password));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach OpenCode: {error}"))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Could not read the OpenCode response: {error}"))?;
+
+    if status == StatusCode::NO_CONTENT || bytes.is_empty() {
+        if status.is_success() {
+            return Ok(Value::Null);
+        }
+    }
+    let value = serde_json::from_slice::<Value>(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    if !status.is_success() {
+        let detail = value
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|errors| errors.first())
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| value.get("message").and_then(Value::as_str))
+            .unwrap_or("OpenCode could not complete the request.");
+        return Err(format!(
+            "OpenCode returned HTTP {}: {detail}",
+            status.as_u16()
+        ));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+fn select_folder() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Choose an OpenCode project folder")
+        .pick_folder()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+fn projects_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate app data folder: {error}"))?;
+    fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create app data folder: {error}"))?;
+    Ok(data_dir.join("projects.json"))
+}
+
+#[tauri::command]
+fn list_saved_projects(app: AppHandle) -> Result<Vec<SavedProject>, String> {
+    let file = projects_file(&app)?;
+    if !file.exists() {
+        return Ok(Vec::new());
+    }
+    let contents = fs::read_to_string(file)
+        .map_err(|error| format!("Could not read saved projects: {error}"))?;
+    serde_json::from_str(&contents)
+        .map_err(|error| format!("Saved project list is invalid: {error}"))
+}
+
+#[tauri::command]
+fn save_project(app: AppHandle, directory: String) -> Result<SavedProject, String> {
+    let path = PathBuf::from(directory)
+        .canonicalize()
+        .map_err(|error| format!("Could not open the selected project folder: {error}"))?;
+    if !path.is_dir() {
+        return Err("The selected project location is not a folder.".to_string());
+    }
+    let project = SavedProject {
+        name: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Project")
+            .to_string(),
+        directory: path.to_string_lossy().into_owned(),
+    };
+    let mut projects = list_saved_projects(app.clone())?;
+    if !projects
+        .iter()
+        .any(|saved| saved.directory == project.directory)
+    {
+        projects.push(project.clone());
+        let json = serde_json::to_string_pretty(&projects)
+            .map_err(|error| format!("Could not save project list: {error}"))?;
+        fs::write(projects_file(&app)?, json)
+            .map_err(|error| format!("Could not save project list: {error}"))?;
+    }
+    Ok(project)
+}
+
+fn checked_project_directory(directory: &str) -> Result<PathBuf, String> {
+    let path = Path::new(directory)
+        .canonicalize()
+        .map_err(|error| format!("Could not open the project folder: {error}"))?;
+    if !path.is_dir() {
+        return Err("The selected project location is not a folder.".to_string());
+    }
+    Ok(path)
+}
+
+fn instructions_path(directory: &str) -> Result<PathBuf, String> {
+    let path = checked_project_directory(directory)?.join("AGENTS.md");
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err("AGENTS.md must be a regular file, not a link or folder.".to_string());
+        }
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+fn read_project_instructions(directory: String) -> Result<String, String> {
+    let path = instructions_path(&directory)?;
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("Could not read AGENTS.md: {error}")),
+    }
+}
+
+#[tauri::command]
+fn write_project_instructions(directory: String, contents: String) -> Result<(), String> {
+    let path = instructions_path(&directory)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("Could not save AGENTS.md: {error}"))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| format!("Could not save AGENTS.md: {error}"))
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            ensure_server,
+            api_request,
+            select_folder,
+            list_saved_projects,
+            save_project,
+            read_project_instructions,
+            write_project_instructions
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building OpenCode Accessible")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<AppState>().stop_server();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{instructions_path, valid_api_path};
+    use std::fs;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn api_requests_are_limited_to_api_routes() {
+        assert!(valid_api_path("/api/session?limit=10"));
+        assert!(!valid_api_path("http://127.0.0.1/api/session"));
+        assert!(!valid_api_path("/api/../config"));
+        assert!(!valid_api_path("/api/session\\..\\config"));
+    }
+
+    #[test]
+    fn instructions_are_scoped_to_a_regular_project_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("create project");
+        let project = project.canonicalize().expect("canonical project path");
+        let directory = project.to_string_lossy().into_owned();
+
+        assert_eq!(
+            instructions_path(&directory).expect("instructions file"),
+            project.join("AGENTS.md")
+        );
+        fs::create_dir(project.join("AGENTS.md")).expect("create invalid instructions folder");
+        assert!(instructions_path(&directory).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instructions_symlinks_are_rejected() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("create project");
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, "unchanged").expect("write fixture");
+        symlink(outside, project.join("AGENTS.md")).expect("create symlink");
+
+        assert!(instructions_path(&project.to_string_lossy()).is_err());
+    }
+}
