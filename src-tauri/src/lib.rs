@@ -294,6 +294,18 @@ async fn api_request(
 }
 
 #[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only web links can be opened.".into());
+    }
+    std::process::Command::new("open")
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn select_folder() -> Option<String> {
     rfd::FileDialog::new()
         .set_title("Open a project folder")
@@ -318,8 +330,10 @@ fn create_project_folder() -> Result<Option<String>, String> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ArchivedSession {
     id: String,
+    parent_id: Option<String>,
     title: String,
     updated: Option<i64>,
 }
@@ -344,22 +358,78 @@ fn list_archived_copilot_sessions(directory: String) -> Vec<ArchivedSession> {
         return Vec::new();
     };
     let Ok(mut statement) = connection
-        .prepare("SELECT id, title, updated_at FROM sessions WHERE archived_at IS NOT NULL ORDER BY updated_at DESC")
+        .prepare("SELECT id, title, updated_at, COALESCE((SELECT parent_session_id FROM chat_parent_links WHERE session_id = sessions.id), (SELECT parent_session_id FROM session_side_chats WHERE session_id = sessions.id), forked_from_session_id, (SELECT a2.session_id FROM workspace_session_aliases a1 JOIN workspace_session_aliases a2 ON a2.workspace_id = a1.workspace_id JOIN sessions s2 ON s2.id = a2.session_id WHERE a1.session_id = sessions.id AND a2.session_id != sessions.id AND s2.created_at < sessions.created_at ORDER BY s2.created_at LIMIT 1)), EXISTS (SELECT 1 FROM workspace_session_aliases a JOIN workspaces w ON w.id = a.workspace_id JOIN projects p ON p.id = w.project_id WHERE a.session_id = sessions.id AND p.main_repo_path = ?1) FROM sessions WHERE (sessions.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM workspace_session_aliases a JOIN workspaces w ON w.id = a.workspace_id WHERE a.session_id = sessions.id AND w.archived_at IS NOT NULL)) ORDER BY updated_at DESC")
     else {
         return Vec::new();
     };
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+    let rows = statement.query_map([&directory], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?))
     });
     let Ok(rows) = rows else { return Vec::new() };
     rows.flatten()
-        .filter(|(id, _, _)| session_cwd(&home, id).as_deref() == Some(directory.as_str()))
-        .map(|(id, title, updated)| ArchivedSession {
+        .filter(|(id, _, _, _, in_project)| *in_project || session_cwd(&home, id).as_deref() == Some(directory.as_str()))
+        .map(|(id, title, updated, parent_id, _)| ArchivedSession {
             id,
+            parent_id,
             title: title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| "Untitled chat".to_string()),
             updated: updated.and_then(|value| parse_utc(value.split('.').next().unwrap_or(""))),
         })
         .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotStats {
+    title: Option<String>,
+    model: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_tokens: i64,
+    reasoning_tokens: i64,
+    nano_aiu: i64,
+    context_tokens: Option<i64>,
+    context_limit: Option<i64>,
+    archived: bool,
+    parent_id: Option<String>,
+}
+
+/// Title and token totals the GitHub Copilot app keeps for each of its sessions; read-only.
+#[tauri::command]
+fn copilot_session_stats(ids: Vec<String>) -> std::collections::HashMap<String, CopilotStats> {
+    let mut found = std::collections::HashMap::new();
+    let Some(home) = home_dir().map(|home| home.join(".copilot")) else { return found };
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        home.join("data.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return found;
+    };
+    let Ok(mut statement) = connection.prepare(
+        "SELECT title, model, total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_nano_aiu, context_current_tokens, context_input_token_limit, (sessions.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM workspace_session_aliases a JOIN workspaces w ON w.id = a.workspace_id WHERE a.session_id = sessions.id AND w.archived_at IS NOT NULL)), COALESCE((SELECT parent_session_id FROM chat_parent_links WHERE session_id = sessions.id), (SELECT parent_session_id FROM session_side_chats WHERE session_id = sessions.id), forked_from_session_id, (SELECT a2.session_id FROM workspace_session_aliases a1 JOIN workspace_session_aliases a2 ON a2.workspace_id = a1.workspace_id JOIN sessions s2 ON s2.id = a2.session_id WHERE a1.session_id = sessions.id AND a2.session_id != sessions.id AND s2.created_at < sessions.created_at ORDER BY s2.created_at LIMIT 1)) FROM sessions WHERE id = ?1",
+    ) else {
+        return found;
+    };
+    for id in ids {
+        let row = statement.query_row([&id], |row| {
+            Ok(CopilotStats {
+                title: row.get(0)?,
+                model: row.get(1)?,
+                input_tokens: row.get(2)?,
+                output_tokens: row.get(3)?,
+                cached_tokens: row.get(4)?,
+                reasoning_tokens: row.get(5)?,
+                nano_aiu: row.get(6)?,
+                context_tokens: row.get(7)?,
+                context_limit: row.get(8)?,
+                archived: row.get(9)?,
+                parent_id: row.get(10)?,
+            })
+        });
+        if let Ok(stats) = row {
+            found.insert(id, stats);
+        }
+    }
+    found
 }
 
 // "YYYY-MM-DDTHH:MM:SS" (UTC) to Unix milliseconds.
@@ -514,8 +584,10 @@ pub fn run() {
             ensure_server,
             api_request,
             select_folder,
+            open_link,
             create_project_folder,
             list_archived_copilot_sessions,
+            copilot_session_stats,
             list_saved_projects,
             save_project,
             read_project_instructions,

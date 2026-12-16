@@ -643,3 +643,87 @@ h2 {
 .contrast-note {
   margin: 0.4rem 0;
 }
+
+.conversation-header h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-header > div:first-child {
+  min-width: 0;
+}
+
+.stats-list {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1.2rem;
+  margin: 0.8rem 0 1rem;
+}
+
+.stats-list dt {
+  color: var(--muted);
+}
+
+.stats-list dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.chat-tree,
+.chat-tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-tree {
+  max-height: 20rem;
+  overflow: auto;
+  padding: 0.25rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+}
+
+.tree-item {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.4rem 0.5rem;
+  color: var(--text);
+  border-radius: 0.35rem;
+  cursor: pointer;
+}
+
+.tree-item[aria-selected="true"] {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.tree-arrow {
+  flex: 0 0 1rem;
+}
+
+.tree-item {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chat-tree {
+  overflow-x: hidden;
+}
+
+.sidebar select,
+.sidebar option {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

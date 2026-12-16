@@ -1,16 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
+import { ChatTree } from "./ChatTree";
+import type { ChatTreeHandle } from "./ChatTree";
 import { Transcript } from "./Transcript";
 import type { TranscriptHandle } from "./Transcript";
 import { AcpProvider, copilotAgent } from "./providers/acp";
 import { OpenCodeProvider } from "./providers/opencode";
 import { defaultSettings, emptySessionState } from "./providers/types";
 import { applyTheme, colorLabels, contrast, presets, resolveColors } from "./theme";
+import type { CopilotStats } from "./providers/types";
 import type { ThemeColors, ThemeSettings } from "./theme";
 import type { Project, Provider, SessionInfo, Settings } from "./providers/types";
 
-// Landmark regions, in Right Option + number order. Preferences is number 6 and opens a dialog.
+// Landmark regions, in Right Option + number order. Preferences (6) and Usage statistics (7) open pop-in dialogs.
 const regions = [
   { id: "projects", label: "Projects" },
   { id: "chats", label: "Chats" },
@@ -18,19 +21,12 @@ const regions = [
   { id: "message", label: "Message" },
   { id: "tools", label: "Tools" },
   { id: "preferences", label: "Preferences" },
+  { id: "stats", label: "Usage statistics" },
 ] as const;
 type RegionId = (typeof regions)[number]["id"];
 
 function projectKey(project: { provider: string; directory: string }) {
   return `${project.provider}|${project.directory}`;
-}
-
-function readableTime(timestamp?: number) {
-  if (!timestamp) return "";
-  const date = new Date(timestamp);
-  return Number.isNaN(date.getTime())
-    ? ""
-    : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
 function sortProjects(projects: Project[]) {
@@ -66,6 +62,8 @@ export default function App() {
   const [status, setStatus] = useState("Starting…");
   const [announcement, setAnnouncementText] = useState("");
   const announceFlip = useRef(false);
+  const [liveOff, setLiveOff] = useState(false);
+  const liveTimer = useRef<number | undefined>(undefined);
   // A trailing invisible character makes repeated identical messages count as a change, so they are spoken again.
   const setAnnouncement = useCallback((text: string) => {
     announceFlip.current = !announceFlip.current;
@@ -82,16 +80,18 @@ export default function App() {
   );
 
   const projectSelect = useRef<HTMLSelectElement>(null);
-  const sessionSelect = useRef<HTMLSelectElement>(null);
+  const sessionTree = useRef<ChatTreeHandle>(null);
   const transcriptRef = useRef<TranscriptHandle>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLElement>(null);
   const preferencesRef = useRef<HTMLDialogElement>(null);
+  const statsRef = useRef<HTMLDialogElement>(null);
+  const [stats, setStats] = useState<CopilotStats | null>(null);
   const lastFocus = useRef<Partial<Record<RegionId, HTMLElement>>>({});
   const actions = useRef({ newChat: noop, newProject: noop, openFolder: noop });
   const [elapsed, setElapsed] = useState(0);
-  const focusWhenLoaded = useRef("");
+  const [pendingOpen, setPendingOpen] = useState("");
 
   const categories = useMemo(
     () => [
@@ -178,24 +178,18 @@ export default function App() {
   }, [provider, directory, selectedSession]);
 
   useEffect(() => {
-    if (state.loaded && focusWhenLoaded.current === selectedSession) {
-      focusWhenLoaded.current = "";
+    if (pendingOpen && pendingOpen === selectedSession && state.loaded) {
+      setPendingOpen("");
       transcriptRef.current?.focusLatest();
     }
-  }, [state.loaded, selectedSession]);
+  }, [pendingOpen, state.loaded, selectedSession]);
 
   const wasBusy = useRef(false);
-  const messagesRef = useRef(state.messages);
-  messagesRef.current = state.messages;
   useEffect(() => {
     if (state.busy !== wasBusy.current) {
       const name = provider?.name ?? "Agent";
       if (state.busy) setAnnouncement(`${name} is working.`);
-      else {
-        const reply = messagesRef.current.filter((item) => item.role === "assistant").at(-1);
-        const text = reply?.blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join(" ").replace(/\s+/g, " ").trim() ?? "";
-        setAnnouncement(text ? `${name} replied: ${text.length > 400 ? `${text.slice(0, 400)}… Open the conversation to read the rest.` : text}` : `${name} finished replying.`);
-      }
+      else setAnnouncement("Response done.");
       wasBusy.current = state.busy;
     }
     if (!state.busy) {
@@ -284,26 +278,58 @@ export default function App() {
     return () => document.removeEventListener("focusin", onFocusIn);
   }, []);
 
+  // Drops queued live-region speech so the screen reader reads the new focus straight away.
+  function interruptSpeech() {
+    setLiveOff(true);
+    setAnnouncementText("");
+    setStatus("");
+    window.clearTimeout(liveTimer.current);
+    liveTimer.current = window.setTimeout(() => setLiveOff(false), 700);
+  }
+
   function focusRegion(id: RegionId) {
+    interruptSpeech();
     if (preferencesRef.current?.open) return;
+    if (id === "stats") {
+      if (statsRef.current?.open) return statsRef.current.close();
+      return openStats();
+    }
+    statsRef.current?.close();
     if (id === "preferences") return openPreferences();
     if (id === "conversation") return transcriptRef.current?.restore();
     if (id === "tools" && !toolsOpen) return toolsButtonRef.current?.focus();
+    if (id === "message") return composerRef.current?.focus();
     const last = lastFocus.current[id];
     if (last?.isConnected && !(last as HTMLButtonElement).disabled) return last.focus();
     const fallback = {
       projects: projectSelect.current,
-      chats: sessionSelect.current,
+      chats: null,
       message: composerRef.current,
       tools: toolsRef.current?.querySelector<HTMLElement>('[role="tab"][tabindex="0"]'),
     }[id];
-    fallback?.focus();
+    if (id === "chats") sessionTree.current?.focus();
+    else fallback?.focus();
   }
 
   useEffect(() => applyTheme(settings.theme), [settings.theme]);
 
   function changeTheme(change: Partial<ThemeSettings>) {
     changeSettings({ theme: { ...settings.theme, ...change } });
+  }
+
+  const refreshStats = useCallback(() => {
+    if (provider?.id !== "copilot" || !selectedSession) return setStats(null);
+    invoke<Record<string, CopilotStats>>("copilot_session_stats", { ids: [selectedSession] })
+      .then((found) => setStats(found[selectedSession] ?? null))
+      .catch(() => setStats(null));
+  }, [provider, selectedSession]);
+
+  useEffect(refreshStats, [refreshStats, state.busy]);
+
+  function openStats() {
+    refreshStats();
+    if (!statsRef.current?.open) statsRef.current?.showModal();
+    statsRef.current?.querySelector<HTMLElement>("h2")?.focus();
   }
 
   function openPreferences() {
@@ -317,7 +343,7 @@ export default function App() {
   }
 
   function addSession(session: SessionInfo) {
-    focusWhenLoaded.current = session.id;
+    setPendingOpen(session.id);
     setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
     setSelectedSession(session.id);
   }
@@ -366,6 +392,23 @@ export default function App() {
     } catch (error) {
       setStatus(String(error));
     }
+  }
+
+  function typeFromConversation(key: string, shift: boolean) {
+    if (!selectedSession) return;
+    if (key === "Enter") {
+      if (shift) setDraft((current) => `${current}\n`);
+      else if (draft.trim()) composerRef.current?.form?.requestSubmit();
+      else setAnnouncement("Can't send: the message is empty.");
+      return;
+    }
+    if (key === "Backspace") {
+      setAnnouncement(draft ? `Deleted ${draft.at(-1) === "\n" ? "new line" : draft.at(-1)}` : "Message is empty");
+      setDraft((current) => current.slice(0, -1));
+      return;
+    }
+    setDraft((current) => current + key);
+    setAnnouncement(key === " " ? "space" : key);
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
@@ -463,23 +506,29 @@ export default function App() {
   actions.current = { newChat: () => void createChat(), newProject: () => void newProject(), openFolder: () => void openFolder() };
 
   const providerName = provider?.name ?? "Agent";
+  const number = (value: number | null | undefined) => (value == null ? "not available" : value.toLocaleString());
+  const contextUsed = state.usage?.used ?? stats?.contextTokens ?? null;
+  const contextSize = state.usage?.size ?? stats?.contextLimit ?? null;
+  const statRows: [string, string][] = [
+    ["Model", state.options.find((option) => option.id === "model")?.choices.find((choice) => choice.value === state.options.find((o) => o.id === "model")?.value)?.name ?? stats?.model ?? "not available"],
+    ["Context used", contextUsed != null && contextSize ? `${number(contextUsed)} of ${number(contextSize)} tokens, ${Math.round((contextUsed / contextSize) * 100)} percent` : "not available"],
+    ["Messages in this chat", String(state.messages.length)],
+    ["Tokens sent", number(stats?.inputTokens)],
+    ["Tokens cached", number(stats?.cachedTokens)],
+    ["Tokens received", number(stats?.outputTokens)],
+    ["Reasoning tokens", number(stats?.reasoningTokens)],
+    ["Credit usage", stats ? `${(stats.nanoAiu / 1e9).toLocaleString(undefined, { maximumFractionDigits: 2 })} AI units` : "not available"],
+  ];
+  if (provider && provider.id !== "copilot") statRows.push(["Note", `${providerName} does not report token or credit totals`]);
   const regionsHelp = regions.map((item) => item.label).join(", ");
   const activeOption = state.options.find((option) => `option:${option.id}` === activeCategory);
-
-  const chatItem = (item: SessionInfo) => (
-    <option key={item.id} value={item.id}>
-      {item.title}{item.updated ? ` — ${readableTime(item.updated)}` : ""}
-    </option>
-  );
-  const activeChats = sessions.filter((item) => !item.archived);
-  const archivedChats = sessions.filter((item) => item.archived);
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <h1>Accessible Agent Chat</h1>
         <p className="shortcut-help">
-          Right Option + 1–6: {regionsHelp}. Command N new chat, Shift Command N new project, Shift Command O open folder, Command comma preferences, Command period stops a reply.
+          Right Option + 1–7: {regionsHelp}. Command N new chat, Shift Command N new project, Shift Command O open folder, Command comma preferences, Command period stops a reply.
         </p>
         <button type="button" className="secondary-button" onClick={openPreferences}>Preferences…</button>
       </header>
@@ -528,33 +577,17 @@ export default function App() {
                 New chat
               </button>
             </div>
-            <label className="visually-hidden" htmlFor="chat-list">Chats in this project</label>
-            <select
-              ref={sessionSelect}
-              id="chat-list"
-              size={Math.max(5, Math.min(10, sessions.length || 5))}
-              value={selectedSession}
-              onChange={(event) => setSelectedSession(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && selectedSession) {
-                  event.preventDefault();
-                  if (state.loaded) transcriptRef.current?.focusLatest();
-                  else focusWhenLoaded.current = selectedSession;
-                }
+            <ChatTree
+              ref={sessionTree}
+              sessions={sessions}
+              selected={selectedSession}
+              onSelect={setSelectedSession}
+              onOpen={(id) => {
+                setSelectedSession(id);
+                setPendingOpen(id);
               }}
-              disabled={!sessions.length}
-            >
-              {sessions.length === 0 && <option value="">No chats in this project</option>}
-              {archivedChats.length ? (
-                <>
-                  <optgroup label="Chats">{activeChats.map(chatItem)}</optgroup>
-                  <optgroup label="Archived chats">{archivedChats.map(chatItem)}</optgroup>
-                </>
-              ) : (
-                activeChats.map(chatItem)
-              )}
-            </select>
-            <p className="help-text">Arrow keys choose a chat. Enter opens it in the conversation.</p>
+            />
+            <p className="help-text">Up and down choose a chat, right and left expand and collapse. Enter opens it in the conversation.</p>
           </nav>
         </div>
 
@@ -580,7 +613,7 @@ export default function App() {
                 <p className="empty-state">Choose a project and chat, or create a new chat to begin.</p>
               ) : (
                 <>
-                  <Transcript key={selectedSession} ref={transcriptRef} messages={state.messages} providerName={providerName} settings={settings} />
+                  <Transcript key={selectedSession} ref={transcriptRef} onType={typeFromConversation} onNotice={setAnnouncement} onOpenLink={(url) => invoke("open_link", { url }).catch((error) => setAnnouncement(String(error)))} messages={state.messages} providerName={providerName} settings={settings} />
                   {state.messages.length === 0 && state.loaded && (
                     <p className="empty-state">This chat is empty. Write a message below to start.</p>
                   )}
@@ -742,9 +775,23 @@ export default function App() {
       </div>
 
       <footer className="statusbar">
-        <p role="status" aria-live="polite">{status}</p>
-        <p className="visually-hidden" role="status" aria-live="polite">{announcement}</p>
+        <p role="status" aria-live={liveOff ? "off" : "polite"}>{status}</p>
+        <p className="visually-hidden" role="status" aria-live={liveOff ? "off" : "polite"}>{announcement}</p>
       </footer>
+
+      <dialog ref={statsRef} className="preferences" aria-labelledby="stats-heading">
+        <h2 id="stats-heading" tabIndex={-1}>Usage statistics</h2>
+        <p className="help-text">{providerName}, {sessions.find((item) => item.id === selectedSession)?.title ?? "no chat selected"}. Right Option 7 or Escape closes this.</p>
+        <dl className="stats-list">
+          {statRows.map(([label, value]) => (
+            <div key={label} style={{ display: "contents" }} tabIndex={0} role="group" aria-label={`${label}: ${value}`}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <button type="button" onClick={() => statsRef.current?.close()}>Close</button>
+      </dialog>
 
       <dialog ref={preferencesRef} className="preferences" aria-labelledby="preferences-heading">
         <h2 id="preferences-heading">Preferences</h2>

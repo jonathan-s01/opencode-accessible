@@ -22,6 +22,7 @@ export type SessionInfo = {
   directory: string;
   updated?: number;
   archived?: boolean;
+  parentId?: string;
 };
 
 export type ConfigChoice = { value: string; name: string; description?: string };
@@ -108,3 +109,17 @@ export interface Provider {
   respondPermission(sessionId: string, permissionId: string, choiceId: string): Promise<void>;
   subscribe(listener: () => void): () => void;
 }
+
+export type CopilotStats = {
+  title?: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+  nanoAiu: number;
+  contextTokens?: number;
+  contextLimit?: number;
+  archived?: boolean;
+  parentId?: string;
+};

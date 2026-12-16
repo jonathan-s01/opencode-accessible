@@ -183,10 +183,18 @@ export class AcpProvider extends SessionStore implements Provider {
     }
     sessions.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
     if (this.id === "copilot") {
+      const stats = await invoke<Record<string, { title?: string; archived?: boolean; parentId?: string }>>("copilot_session_stats", { ids: sessions.map((item) => item.id) }).catch(() => ({}) as Record<string, { title?: string; archived?: boolean; parentId?: string }>);
+      for (const item of sessions) {
+        const found = stats[item.id];
+        const title = found?.title?.trim();
+        if (title) item.title = title;
+        if (found?.archived) item.archived = true;
+        if (found?.parentId) item.parentId = found.parentId;
+      }
       const known = new Set(sessions.map((item) => item.id));
-      const archived = await invoke<{ id: string; title: string; updated?: number }[]>("list_archived_copilot_sessions", { directory }).catch(() => []);
+      const archived = await invoke<{ id: string; title: string; updated?: number; parentId?: string }[]>("list_archived_copilot_sessions", { directory }).catch(() => []);
       for (const item of archived) {
-        if (!known.has(item.id)) sessions.push({ id: item.id, title: item.title, directory, updated: item.updated, archived: true });
+        if (!known.has(item.id)) sessions.push({ id: item.id, title: item.title, directory, updated: item.updated, archived: true, parentId: item.parentId });
       }
     }
     return sessions;
