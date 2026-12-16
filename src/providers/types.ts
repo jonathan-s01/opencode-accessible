@@ -71,13 +71,18 @@ export type Settings = {
   showThoughts: boolean;
   showToolDetails: boolean;
   theme: ThemeSettings;
+  /** App to open each kind of target with; blank means the in-app view for Markdown and the system default otherwise. */
+  openers: Record<OpenerKind, string>;
 };
+
+export type OpenerKind = "link" | "markdown" | "pdf" | "other";
 
 export const defaultSettings: Settings = {
   autoApprove: true,
   showThoughts: false,
   showToolDetails: false,
   theme: defaultTheme,
+  openers: { link: "", markdown: "", pdf: "", other: "" },
 };
 
 export const emptySessionState: SessionState = {

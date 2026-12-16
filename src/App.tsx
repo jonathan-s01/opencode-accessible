@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { FormEvent, KeyboardEvent } from "react";
 import { ChatTree } from "./ChatTree";
 import type { ChatTreeHandle } from "./ChatTree";
+import { DocumentView } from "./DocumentView";
+import type { Doc } from "./DocumentView";
 import { Transcript } from "./Transcript";
 import type { TranscriptHandle } from "./Transcript";
 import { AcpProvider, copilotAgent } from "./providers/acp";
@@ -115,7 +117,12 @@ export default function App() {
   const statsRef = useRef<HTMLDialogElement>(null);
   const [stats, setStats] = useState<CopilotStats | null>(null);
   const lastFocus = useRef<Partial<Record<RegionId, HTMLElement>>>({});
-  const actions = useRef({ newChat: noop, newProject: noop, openFolder: noop });
+  const actions = useRef<Record<string, () => void>>({});
+  const [docs, setDocs] = useState<Doc[]>([]);
+  const [activeTab, setActiveTab] = useState("chat");
+  const docsOpen = useRef(false);
+  const closeArmed = useRef("");
+  docsOpen.current = docs.length > 0;
   const [elapsed, setElapsed] = useState(0);
   const [pendingOpen, setPendingOpen] = useState("");
 
@@ -262,12 +269,14 @@ export default function App() {
       }
       if (event.metaKey && !event.ctrlKey && !event.altKey) {
         const key = event.key.toLowerCase();
-        const run = key === "n" ? (event.shiftKey ? "newProject" : "newChat") : key === "o" && event.shiftKey ? "openFolder" : key === "," ? "preferences" : "";
+        const tabKeys: Record<string, string> = { e: "toggleEdit", s: "saveDoc", w: "closeTab", "[": "prevTab", "]": "nextTab" };
+        const tabKey = docsOpen.current ? (/^[1-9]$/.test(key) ? `tab${key}` : tabKeys[key]) : "";
+        const run = key === "n" ? (event.shiftKey ? "newProject" : "newChat") : key === "o" ? (event.shiftKey ? "openFolder" : "pickDocument") : key === "," ? "preferences" : tabKey && !event.shiftKey ? tabKey : "";
         if (run) {
           event.preventDefault();
           if (preferencesRef.current?.open) return;
           if (run === "preferences") openPreferences();
-          else actions.current[run]();
+          else actions.current[run]?.();
           return;
         }
       }
@@ -322,7 +331,10 @@ export default function App() {
     }
     statsRef.current?.close();
     if (id === "preferences") return openPreferences();
-    if (id === "conversation") return transcriptRef.current?.restore();
+    if (id === "conversation") {
+      if (activeTab !== "chat") return document.querySelector<HTMLElement>("[data-doc-active]")?.focus();
+      return transcriptRef.current?.restore();
+    }
     if (id === "tools" && !toolsOpen) return toolsButtonRef.current?.focus();
     if (id === "message") return composerRef.current?.focus();
     const last = lastFocus.current[id];
@@ -540,7 +552,98 @@ export default function App() {
     }
   }
 
-  actions.current = { newChat: () => void createChat(), newProject: () => void newProject(), openFolder: () => void openFolder() };
+  const openers = settings.openers;
+  const textExtensions = /\.(md|markdown|txt|json|ya?ml|toml|csv|log|tsx?|jsx?|py|rs|html?|css|sh|swift|xml|ini|cfg)$/i;
+
+  async function openExternal(target: string, kind: keyof typeof openers) {
+    try {
+      await invoke("open_target", { target, app: openers[kind] || null });
+      setAnnouncement(`Opened ${target.split("/").at(-1) || target}.`);
+    } catch (error) {
+      setAnnouncement(String(error));
+    }
+  }
+
+  function activateTab(path: string) {
+    setActiveTab(path);
+    window.requestAnimationFrame(() => {
+      if (path === "chat") transcriptRef.current?.restore();
+      else document.querySelector<HTMLElement>("[data-doc-active]")?.focus();
+    });
+  }
+
+  async function openTarget(raw: string) {
+    if (/^https?:\/\//i.test(raw)) return openExternal(raw, "link");
+    try {
+      const path = await invoke<string>("resolve_path", { raw, base: directory });
+      const kind = /\.pdf$/i.test(path) ? "pdf" : /\.(md|markdown)$/i.test(path) ? "markdown" : "other";
+      if (!textExtensions.test(path) || (kind === "markdown" && openers.markdown)) return openExternal(path, kind);
+      const existing = docs.find((doc) => doc.path === path);
+      if (existing) return activateTab(path);
+      const text = await invoke<string>("read_document", { path });
+      const name = path.split("/").at(-1) ?? path;
+      setDocs((current) => [...current, { path, name, text, saved: text, editing: false }]);
+      setActiveTab(path);
+      setAnnouncement(`Opened ${name} in a tab.`);
+      window.requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-doc-active]")?.focus());
+    } catch (error) {
+      setAnnouncement(String(error));
+    }
+  }
+
+  async function pickDocument() {
+    const picked = await invoke<string | null>("pick_file", { appOnly: false });
+    if (picked) void openTarget(picked);
+  }
+
+  const tabPaths = ["chat", ...docs.map((doc) => doc.path)];
+  const current = docs.find((doc) => doc.path === activeTab);
+
+  function goToTab(index: number) {
+    const path = tabPaths[((index % tabPaths.length) + tabPaths.length) % tabPaths.length];
+    const label = path === "chat" ? "Chat" : docs.find((doc) => doc.path === path)?.name;
+    setAnnouncement(`${label}, tab ${tabPaths.indexOf(path) + 1} of ${tabPaths.length}`);
+    activateTab(path);
+  }
+
+  function updateDoc(path: string, change: Partial<Doc>) {
+    setDocs((all) => all.map((doc) => (doc.path === path ? { ...doc, ...change } : doc)));
+  }
+
+  async function saveDoc() {
+    if (!current) return;
+    try {
+      await invoke("write_document", { path: current.path, contents: current.text });
+      updateDoc(current.path, { saved: current.text });
+      setAnnouncement(`Saved ${current.name}.`);
+    } catch (error) {
+      setAnnouncement(String(error));
+    }
+  }
+
+  function closeTab() {
+    if (!current) return;
+    if (current.text !== current.saved && closeArmed.current !== current.path) {
+      closeArmed.current = current.path;
+      return setAnnouncement(`${current.name} has unsaved changes. Command S saves; Command W again closes without saving.`);
+    }
+    closeArmed.current = "";
+    const index = tabPaths.indexOf(current.path);
+    setDocs((all) => all.filter((doc) => doc.path !== current.path));
+    setAnnouncement(`Closed ${current.name}.`);
+    setActiveTab(tabPaths[index - 1]);
+    window.requestAnimationFrame(() => (tabPaths[index - 1] === "chat" ? transcriptRef.current?.restore() : document.querySelector<HTMLElement>("[data-doc-active]")?.focus()));
+  }
+
+  actions.current = {
+    pickDocument: () => void pickDocument(),
+    toggleEdit: () => current && updateDoc(current.path, { editing: !current.editing }),
+    saveDoc: () => void saveDoc(),
+    closeTab,
+    prevTab: () => goToTab(tabPaths.indexOf(activeTab) - 1),
+    nextTab: () => goToTab(tabPaths.indexOf(activeTab) + 1),
+    ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`tab${n}`, () => n <= tabPaths.length && goToTab(n - 1)])),
+    newChat: () => void createChat(), newProject: () => void newProject(), openFolder: () => void openFolder() };
 
   const providerName = provider?.name ?? "Agent";
   const number = (value: number | null | undefined) => (value == null ? "not available" : value.toLocaleString());
@@ -645,12 +748,29 @@ export default function App() {
                 </p>
               )}
             </div>
-            <div className="conversation-content">
+            {docs.length > 0 && (
+              <div role="tablist" aria-label="Open items" className="doc-tabs">
+                {tabPaths.map((path, index) => {
+                  const doc = docs.find((item) => item.path === path);
+                  return (
+                    <button key={path} type="button" role="tab" aria-selected={path === activeTab} tabIndex={path === activeTab ? 0 : -1} onClick={() => goToTab(index)}>
+                      {doc ? `${doc.name}${doc.text !== doc.saved ? " (unsaved)" : ""}${doc.editing ? " (editing)" : ""}` : "Chat"}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {docs.map((doc) => (
+              <div key={doc.path} className="conversation-content" hidden={activeTab !== doc.path}>
+                <DocumentView doc={doc} active={activeTab === doc.path} onChange={(text) => updateDoc(doc.path, { text })} onNotice={setAnnouncement} onOpenLink={(target) => void openTarget(target)} />
+              </div>
+            ))}
+            <div className="conversation-content" hidden={activeTab !== "chat"}>
               {!selectedSession ? (
                 <p className="empty-state">Choose a project and chat, or create a new chat to begin.</p>
               ) : (
                 <>
-                  <Transcript key={selectedSession} ref={transcriptRef} onType={typeFromConversation} onNotice={setAnnouncement} onOpenLink={(url) => invoke("open_link", { url }).catch((error) => setAnnouncement(String(error)))} messages={state.messages} providerName={providerName} settings={settings} />
+                  <Transcript key={selectedSession} ref={transcriptRef} onType={typeFromConversation} onNotice={setAnnouncement} onOpenLink={(target) => void openTarget(target)} messages={state.messages} providerName={providerName} settings={settings} />
                   {state.messages.length === 0 && state.loaded && (
                     <p className="empty-state">This chat is empty. Write a message below to start.</p>
                   )}
@@ -845,6 +965,33 @@ export default function App() {
             <input type="checkbox" checked={settings.showToolDetails} onChange={(event) => changeSettings({ showToolDetails: event.target.checked })} />
             Show tool activity (tool names, input and output) in the conversation
           </label>
+        </div>
+
+        <h3>Open with</h3>
+        <div className="settings-list">
+          {(["link", "markdown", "pdf", "other"] as const).map((kind) => (
+            <div key={kind} className="opener-row">
+              <span>
+                {{ link: "Web links", markdown: "Markdown documents", pdf: "PDF files", other: "Other files" }[kind]}:{" "}
+                {openers[kind] ? openers[kind].split("/").at(-1)?.replace(/\.app$/, "") : kind === "markdown" ? "in a tab in this app" : "system default"}
+              </span>{" "}
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={async () => {
+                  const app = await invoke<string | null>("pick_file", { appOnly: true });
+                  if (app) changeSettings({ openers: { ...openers, [kind]: app } });
+                }}
+              >
+                Choose app for {{ link: "web links", markdown: "Markdown", pdf: "PDFs", other: "other files" }[kind]}…
+              </button>{" "}
+              {openers[kind] && (
+                <button type="button" className="secondary-button" onClick={() => changeSettings({ openers: { ...openers, [kind]: "" } })}>
+                  Reset
+                </button>
+              )}
+            </div>
+          ))}
         </div>
 
         <h3>Appearance</h3>

@@ -324,16 +324,74 @@ fn speak(app: AppHandle, text: String) {
     let _ = (app, text);
 }
 
+/// Opens a web link or an existing file with the chosen app, or the macOS default when none is set.
 #[tauri::command]
-fn open_link(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only web links can be opened.".into());
+fn open_target(target: String, app: Option<String>) -> Result<(), String> {
+    let is_link = target.starts_with("https://") || target.starts_with("http://");
+    if !is_link && !Path::new(&target).is_file() {
+        return Err("That is not a web link or an existing file.".into());
     }
-    std::process::Command::new("open")
-        .arg(&url)
+    let mut command = std::process::Command::new("open");
+    if let Some(app) = app.filter(|app| !app.trim().is_empty()) {
+        command.arg("-a").arg(app);
+    }
+    command
+        .arg(&target)
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+/// Turns a path as written in a message (file://, ~, relative, trailing :line) into an existing absolute file path.
+#[tauri::command]
+fn resolve_path(raw: String, base: String) -> Result<String, String> {
+    let mut text = raw.trim().trim_start_matches("file://").to_string();
+    while text.rsplit_once(':').is_some_and(|(_, tail)| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())) {
+        text = text.rsplit_once(':').map(|(head, _)| head.to_string()).unwrap_or(text);
+    }
+    let path = if let Some(rest) = text.strip_prefix("~/") {
+        home_dir().ok_or("No home folder.")?.join(rest)
+    } else if Path::new(&text).is_absolute() {
+        PathBuf::from(&text)
+    } else {
+        Path::new(&base).join(&text)
+    };
+    let path = path.canonicalize().map_err(|_| format!("No file at {text}"))?;
+    if !path.is_file() {
+        return Err(format!("{text} is not a file"));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn read_document(path: String) -> Result<String, String> {
+    let path = Path::new(&path);
+    let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
+    if !path.is_file() || size > 5_000_000 {
+        return Err("That is not a text file under 5 MB.".into());
+    }
+    String::from_utf8(fs::read(path).map_err(|error| error.to_string())?)
+        .map_err(|_| "That file is not text.".to_string())
+}
+
+#[tauri::command]
+fn write_document(path: String, contents: String) -> Result<(), String> {
+    let path = Path::new(&path);
+    if !path.is_file() {
+        return Err("Only existing files can be saved.".into());
+    }
+    fs::write(path, contents).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn pick_file(app_only: bool) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new();
+    dialog = if app_only {
+        dialog.set_title("Choose an app").set_directory("/Applications").add_filter("Applications", &["app"])
+    } else {
+        dialog.set_title("Open a document")
+    };
+    dialog.pick_file().map(|path| path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -615,7 +673,11 @@ pub fn run() {
             ensure_server,
             api_request,
             select_folder,
-            open_link,
+            open_target,
+            resolve_path,
+            read_document,
+            write_document,
+            pick_file,
             speak,
             create_project_folder,
             list_archived_copilot_sessions,
@@ -643,11 +705,23 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{instructions_path, valid_api_path};
+    use super::{instructions_path, resolve_path, valid_api_path};
     use std::fs;
 
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn paths_resolve_relative_to_the_project_with_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, "hi").unwrap();
+        let base = dir.path().to_string_lossy().into_owned();
+        let expected = file.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(resolve_path("notes.md:12:3".into(), base.clone()).unwrap(), expected);
+        assert_eq!(resolve_path(format!("file://{expected}"), base.clone()).unwrap(), expected);
+        assert!(resolve_path("missing.md".into(), base).is_err());
+    }
 
     #[test]
     fn api_requests_are_limited_to_api_routes() {
