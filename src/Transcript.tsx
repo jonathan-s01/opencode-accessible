@@ -4,7 +4,7 @@ import { memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState
 import type { KeyboardEvent, Ref } from "react";
 import type { Block, ChatMessage, Settings } from "./providers/types";
 
-export type TranscriptHandle = { focusLatest(): void };
+export type TranscriptHandle = { focusLatest(): void; restore(): void };
 
 function offsetIn(root: Node, node: Node, offset: number) {
   const range = document.createRange();
@@ -34,7 +34,11 @@ function MarkdownBlock({ text }: { text: string }) {
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string);
+    // Message headings are h3, so the agent's own headings nest beneath them.
+    const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string).replace(
+      /<(\/?)h([1-6])(?=[\s>])/g,
+      (_, slash: string, level: string) => `<${slash}h${Math.min(6, Number(level) + 3)}`,
+    );
     if (html === rendered.current) return;
     rendered.current = html;
 
@@ -64,6 +68,7 @@ function BlockView({ block, settings }: { block: Block; settings: Settings }) {
     case "thought":
       return settings.showThoughts ? <p className="muted">Thinking: {block.text}</p> : null;
     case "tool":
+      if (!settings.showToolDetails) return null;
       return (
         <div className="activity">
           <p>Tool: {block.title}, {block.status}</p>
@@ -140,6 +145,7 @@ export function Transcript({
   const [version, setVersion] = useState(0);
   const caret = useRef(0);
   const restoreCaret = useRef(false);
+  const placed = useRef(false);
 
   useEffect(() => {
     const track = () => {
@@ -147,6 +153,7 @@ export function Transcript({
       const selection = window.getSelection();
       if (element && selection?.isCollapsed && selection.anchorNode && element.contains(selection.anchorNode)) {
         caret.current = offsetIn(element, selection.anchorNode, selection.anchorOffset);
+        placed.current = true;
       }
     };
     document.addEventListener("selectionchange", track);
@@ -178,7 +185,19 @@ export function Transcript({
       range.collapse(true);
       selection?.removeAllRanges();
       selection?.addRange(range);
-      target.scrollIntoView({ block: "start" });
+      target.scrollIntoView({ block: "nearest" });
+    },
+    restore() {
+      const element = root.current;
+      if (!element) return;
+      if (!placed.current) {
+        this.focusLatest();
+        return;
+      }
+      element.focus({ preventScroll: true });
+      const [node, offset] = pointAt(element, caret.current);
+      window.getSelection()?.setBaseAndExtent(node, offset, node, offset);
+      (node.parentElement ?? element).scrollIntoView({ block: "nearest" });
     },
   }));
 

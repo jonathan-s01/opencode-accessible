@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { AcpClient } from "./acpClient";
 import { SessionStore } from "./store";
 import type {
@@ -180,7 +181,15 @@ export class AcpProvider extends SessionStore implements Provider {
       cursor = result?.nextCursor ?? undefined;
       if (!cursor) break;
     }
-    return sessions.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+    sessions.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+    if (this.id === "copilot") {
+      const known = new Set(sessions.map((item) => item.id));
+      const archived = await invoke<{ id: string; title: string; updated?: number }[]>("list_archived_copilot_sessions", { directory }).catch(() => []);
+      for (const item of archived) {
+        if (!known.has(item.id)) sessions.push({ id: item.id, title: item.title, directory, updated: item.updated, archived: true });
+      }
+    }
+    return sessions;
   }
 
   private applySessionSetup(sessionId: string, result: Json) {

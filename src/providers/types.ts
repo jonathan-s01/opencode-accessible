@@ -1,3 +1,6 @@
+import type { ThemeSettings } from "../theme";
+import { defaultTheme } from "../theme";
+
 export type Block =
   | { type: "text"; text: string }
   | { type: "thought"; text: string }
@@ -18,6 +21,7 @@ export type SessionInfo = {
   title: string;
   directory: string;
   updated?: number;
+  archived?: boolean;
 };
 
 export type ConfigChoice = { value: string; name: string; description?: string };
@@ -65,12 +69,14 @@ export type Settings = {
   autoApprove: boolean;
   showThoughts: boolean;
   showToolDetails: boolean;
+  theme: ThemeSettings;
 };
 
 export const defaultSettings: Settings = {
   autoApprove: true,
   showThoughts: false,
   showToolDetails: false,
+  theme: defaultTheme,
 };
 
 export const emptySessionState: SessionState = {

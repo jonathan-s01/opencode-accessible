@@ -6,9 +6,20 @@ import type { TranscriptHandle } from "./Transcript";
 import { AcpProvider, copilotAgent } from "./providers/acp";
 import { OpenCodeProvider } from "./providers/opencode";
 import { defaultSettings, emptySessionState } from "./providers/types";
+import { applyTheme, colorLabels, contrast, presets, resolveColors } from "./theme";
+import type { ThemeColors, ThemeSettings } from "./theme";
 import type { Project, Provider, SessionInfo, Settings } from "./providers/types";
 
-const regionCount = 6;
+// Landmark regions, in Right Option + number order. Preferences is number 6 and opens a dialog.
+const regions = [
+  { id: "projects", label: "Projects" },
+  { id: "chats", label: "Chats" },
+  { id: "conversation", label: "Conversation" },
+  { id: "message", label: "Message" },
+  { id: "tools", label: "Tools" },
+  { id: "preferences", label: "Preferences" },
+] as const;
+type RegionId = (typeof regions)[number]["id"];
 
 function projectKey(project: { provider: string; directory: string }) {
   return `${project.provider}|${project.directory}`;
@@ -48,11 +59,18 @@ export default function App() {
   const [selectedSession, setSelectedSession] = useState("");
   const [newFolderProvider, setNewFolderProvider] = useState("copilot");
   const [category, setCategory] = useState("");
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [instructions, setInstructions] = useState("");
   const [instructionsDirty, setInstructionsDirty] = useState(false);
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState("Starting…");
-  const [announcement, setAnnouncement] = useState("");
+  const [announcement, setAnnouncementText] = useState("");
+  const announceFlip = useRef(false);
+  // A trailing invisible character makes repeated identical messages count as a change, so they are spoken again.
+  const setAnnouncement = useCallback((text: string) => {
+    announceFlip.current = !announceFlip.current;
+    setAnnouncementText(announceFlip.current ? text : `${text}\u200b`);
+  }, []);
 
   const project = projects.find((item) => projectKey(item) === selectedProject);
   const provider = project ? providers[project.provider] : undefined;
@@ -69,7 +87,10 @@ export default function App() {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
   const toolsRef = useRef<HTMLElement>(null);
-  const settingsRegionRef = useRef<HTMLElement>(null);
+  const preferencesRef = useRef<HTMLDialogElement>(null);
+  const lastFocus = useRef<Partial<Record<RegionId, HTMLElement>>>({});
+  const actions = useRef({ newChat: noop, newProject: noop, openFolder: noop });
+  const [elapsed, setElapsed] = useState(0);
   const focusWhenLoaded = useRef("");
 
   const categories = useMemo(
@@ -164,12 +185,31 @@ export default function App() {
   }, [state.loaded, selectedSession]);
 
   const wasBusy = useRef(false);
+  const messagesRef = useRef(state.messages);
+  messagesRef.current = state.messages;
   useEffect(() => {
     if (state.busy !== wasBusy.current) {
-      setAnnouncement(state.busy ? "Reply started." : "Reply done.");
+      const name = provider?.name ?? "Agent";
+      if (state.busy) setAnnouncement(`${name} is working.`);
+      else {
+        const reply = messagesRef.current.filter((item) => item.role === "assistant").at(-1);
+        const text = reply?.blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join(" ").replace(/\s+/g, " ").trim() ?? "";
+        setAnnouncement(text ? `${name} replied: ${text.length > 400 ? `${text.slice(0, 400)}… Open the conversation to read the rest.` : text}` : `${name} finished replying.`);
+      }
       wasBusy.current = state.busy;
     }
-  }, [state.busy]);
+    if (!state.busy) {
+      setElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      const seconds = Math.round((Date.now() - started) / 1000);
+      setElapsed(seconds);
+      if (seconds > 0 && seconds % 30 === 0) setAnnouncement(`Still working, ${seconds} seconds.`);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [state.busy, provider, setAnnouncement]);
 
   const lastPermissionCount = useRef(0);
   useEffect(() => {
@@ -200,30 +240,22 @@ export default function App() {
         stop();
         return;
       }
+      if (event.metaKey && !event.ctrlKey && !event.altKey) {
+        const key = event.key.toLowerCase();
+        const run = key === "n" ? (event.shiftKey ? "newProject" : "newChat") : key === "o" && event.shiftKey ? "openFolder" : key === "," ? "preferences" : "";
+        if (run) {
+          event.preventDefault();
+          if (preferencesRef.current?.open) return;
+          if (run === "preferences") openPreferences();
+          else actions.current[run]();
+          return;
+        }
+      }
       const match = /^Digit([1-9])$/.exec(event.code);
-      if (!rightOptionDown || !event.altKey || !match || Number(match[1]) > regionCount) return;
+      if (!rightOptionDown || !event.altKey || !match || Number(match[1]) > regions.length) return;
       event.preventDefault();
       event.stopPropagation();
-      switch (Number(match[1])) {
-        case 1:
-          projectSelect.current?.focus();
-          break;
-        case 2:
-          sessionSelect.current?.focus();
-          break;
-        case 3:
-          transcriptRef.current?.focusLatest();
-          break;
-        case 4:
-          composerRef.current?.focus();
-          break;
-        case 5:
-          toolsRef.current?.querySelector<HTMLElement>('[role="tab"][tabindex="0"]')?.focus();
-          break;
-        case 6:
-          settingsRegionRef.current?.querySelector<HTMLElement>("input")?.focus();
-          break;
-      }
+      focusRegion(regions[Number(match[1]) - 1].id);
     };
     const onKeyUp = (event: globalThis.KeyboardEvent) => {
       if (isRightOption(event)) rightOptionDown = false;
@@ -241,6 +273,43 @@ export default function App() {
     };
   }, [stop]);
 
+  // Remember where focus was in each region so jumping back lands in the same place.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as HTMLElement;
+      const id = target.closest<HTMLElement>("[data-region]")?.dataset.region as RegionId | undefined;
+      if (id && id !== "conversation") lastFocus.current[id] = target;
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
+
+  function focusRegion(id: RegionId) {
+    if (preferencesRef.current?.open) return;
+    if (id === "preferences") return openPreferences();
+    if (id === "conversation") return transcriptRef.current?.restore();
+    if (id === "tools" && !toolsOpen) return toolsButtonRef.current?.focus();
+    const last = lastFocus.current[id];
+    if (last?.isConnected && !(last as HTMLButtonElement).disabled) return last.focus();
+    const fallback = {
+      projects: projectSelect.current,
+      chats: sessionSelect.current,
+      message: composerRef.current,
+      tools: toolsRef.current?.querySelector<HTMLElement>('[role="tab"][tabindex="0"]'),
+    }[id];
+    fallback?.focus();
+  }
+
+  useEffect(() => applyTheme(settings.theme), [settings.theme]);
+
+  function changeTheme(change: Partial<ThemeSettings>) {
+    changeSettings({ theme: { ...settings.theme, ...change } });
+  }
+
+  function openPreferences() {
+    if (!preferencesRef.current?.open) preferencesRef.current?.showModal();
+  }
+
   function changeSettings(change: Partial<Settings>) {
     const next = { ...settings, ...change };
     setSettings(next);
@@ -253,25 +322,44 @@ export default function App() {
     setSelectedSession(session.id);
   }
 
-  async function addProject() {
+  async function addProjectAt(picked: string, verb: string) {
     try {
-      const picked = await invoke<string | null>("select_folder");
-      if (!picked) return;
       const saved = await invoke<Project>("save_project", { directory: picked, provider: newFolderProvider });
       const target = providers[saved.provider];
       setProjects((current) => sortProjects([...current.filter((item) => projectKey(item) !== projectKey(saved)), saved]));
       setSelectedProject(projectKey(saved));
-      setStatus(`${saved.name} added. Creating its first chat…`);
+      setStatus(`${saved.name} ${verb}. Creating its first chat…`);
       await target.connect();
       addSession(await target.createSession(saved.directory));
-      setStatus(`${saved.name} added with its first chat.`);
+      setStatus(`${saved.name} ${verb} with its first chat.`);
+    } catch (error) {
+      setStatus(String(error));
+    }
+  }
+
+  async function openFolder() {
+    try {
+      const picked = await invoke<string | null>("select_folder");
+      if (picked) await addProjectAt(picked, "added");
+    } catch (error) {
+      setStatus(String(error));
+    }
+  }
+
+  async function newProject() {
+    try {
+      const picked = await invoke<string | null>("create_project_folder");
+      if (picked) await addProjectAt(picked, "created");
     } catch (error) {
       setStatus(String(error));
     }
   }
 
   async function createChat() {
-    if (!provider || !directory) return;
+    if (!provider || !directory) {
+      setStatus("Select a project first, or add one with Shift Command O.");
+      return;
+    }
     try {
       addSession(await provider.createSession(directory));
       setStatus("New chat created.");
@@ -283,13 +371,17 @@ export default function App() {
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || !provider || !selectedSession || state.busy) return;
+    if (!provider || !selectedSession) return setAnnouncement("Can't send: choose or create a chat first.");
+    if (state.busy) return setAnnouncement(`Can't send: ${provider.name} is still working.`);
+    if (!text) return setAnnouncement("Can't send: the message is empty.");
     setDraft("");
+    setAnnouncement("Message sent.");
     try {
       await provider.send(directory, selectedSession, text);
     } catch (error) {
       setDraft((current) => current || text);
       setStatus(String(error));
+      setAnnouncement(`Message failed: ${String(error)}`);
     }
   }
 
@@ -331,6 +423,7 @@ export default function App() {
 
   function chooseCategory(next: string) {
     setCategory(next);
+    setToolsOpen(true);
     window.requestAnimationFrame(() => {
       toolsRef.current?.querySelector<HTMLElement>(`[role="tab"][data-category="${CSS.escape(next)}"]`)?.focus();
     });
@@ -339,6 +432,7 @@ export default function App() {
   function onToolsKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.key === "Escape") {
       event.preventDefault();
+      setToolsOpen(false);
       toolsButtonRef.current?.focus();
       return;
     }
@@ -366,32 +460,41 @@ export default function App() {
     }
   }
 
+  actions.current = { newChat: () => void createChat(), newProject: () => void newProject(), openFolder: () => void openFolder() };
+
   const providerName = provider?.name ?? "Agent";
+  const regionsHelp = regions.map((item) => item.label).join(", ");
   const activeOption = state.options.find((option) => `option:${option.id}` === activeCategory);
 
+  const chatItem = (item: SessionInfo) => (
+    <option key={item.id} value={item.id}>
+      {item.title}{item.updated ? ` — ${readableTime(item.updated)}` : ""}
+    </option>
+  );
+  const activeChats = sessions.filter((item) => !item.archived);
+  const archivedChats = sessions.filter((item) => item.archived);
+
   return (
-    <main className="app-shell">
+    <div className="app-shell">
       <header className="topbar">
-        <div>
-          <h1>Accessible Agent Chat</h1>
-          <p>GitHub Copilot and OpenCode, with keyboard and screen-reader-friendly controls</p>
-        </div>
+        <h1>Accessible Agent Chat</h1>
+        <p className="shortcut-help">
+          Right Option + 1–6: {regionsHelp}. Command N new chat, Shift Command N new project, Shift Command O open folder, Command comma preferences, Command period stops a reply.
+        </p>
+        <button type="button" className="secondary-button" onClick={openPreferences}>Preferences…</button>
       </header>
 
-      <p className="shortcut-help">
-        Right Option + 1–6 moves to Projects, Chats, Conversation, Message, Tools, and Settings. Command or Control + Period stops a running reply.
-      </p>
-
       <div className="workspace">
-        <aside className="sidebar" aria-label="Project and chat navigation">
-          <section aria-labelledby="projects-heading">
+        <div className="sidebar">
+          <nav aria-label="Projects" data-region="projects">
             <div className="section-title">
-              <h2 id="projects-heading">1. Projects</h2>
-              <button type="button" className="secondary-button" onClick={addProject}>
-                Add folder…
-              </button>
+              <h2>Projects</h2>
+              <span className="button-row">
+                <button type="button" className="secondary-button" onClick={() => void openFolder()}>Open folder…</button>
+                <button type="button" className="secondary-button" onClick={() => void newProject()}>New project…</button>
+              </span>
             </div>
-            <label htmlFor="new-folder-provider" className="help-text">Agent for new folders</label>
+            <label htmlFor="new-folder-provider" className="help-text">Agent for new projects</label>
             <select
               id="new-folder-provider"
               value={newFolderProvider}
@@ -416,12 +519,12 @@ export default function App() {
                 </option>
               ))}
             </select>
-          </section>
+          </nav>
 
-          <section aria-labelledby="chats-heading" className="chat-navigation">
+          <nav aria-label="Chats" data-region="chats" className="chat-navigation">
             <div className="section-title">
-              <h2 id="chats-heading">2. Chats</h2>
-              <button type="button" className="secondary-button" onClick={createChat} disabled={!project}>
+              <h2>Chats</h2>
+              <button type="button" className="secondary-button" onClick={() => void createChat()} disabled={!project}>
                 New chat
               </button>
             </div>
@@ -442,44 +545,53 @@ export default function App() {
               disabled={!sessions.length}
             >
               {sessions.length === 0 && <option value="">No chats in this project</option>}
-              {sessions.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.title}{item.updated ? ` — ${readableTime(item.updated)}` : ""}
-                </option>
-              ))}
+              {archivedChats.length ? (
+                <>
+                  <optgroup label="Chats">{activeChats.map(chatItem)}</optgroup>
+                  <optgroup label="Archived chats">{archivedChats.map(chatItem)}</optgroup>
+                </>
+              ) : (
+                activeChats.map(chatItem)
+              )}
             </select>
             <p className="help-text">Arrow keys choose a chat. Enter opens it in the conversation.</p>
-          </section>
-        </aside>
+          </nav>
+        </div>
 
         <div className="main-column">
-          <section className="conversation-panel" aria-labelledby="conversation-heading">
+          <main className="conversation-panel" aria-label="Conversation" data-region="conversation">
             <div className="conversation-header">
               <div>
-                <h2 id="conversation-heading">3. Conversation</h2>
+                <h2>{sessions.find((item) => item.id === selectedSession)?.title ?? "Choose or create a chat"}</h2>
                 <p className="help-text">
-                  {sessions.find((item) => item.id === selectedSession)?.title ?? "Choose or create a chat"}
+                  {providerName}
                   {state.usage ? ` — context ${Math.round((state.usage.used / state.usage.size) * 100)}% used` : ""}
                 </p>
               </div>
+              {state.busy && (
+                <p className="working">
+                  <span className="spinner" aria-hidden="true" />
+                  Working… {elapsed}s
+                </p>
+              )}
             </div>
             <div className="conversation-content">
               {!selectedSession ? (
                 <p className="empty-state">Choose a project and chat, or create a new chat to begin.</p>
               ) : (
                 <>
-                  <Transcript ref={transcriptRef} messages={state.messages} providerName={providerName} settings={settings} />
+                  <Transcript key={selectedSession} ref={transcriptRef} messages={state.messages} providerName={providerName} settings={settings} />
                   {state.messages.length === 0 && state.loaded && (
                     <p className="empty-state">This chat is empty. Write a message below to start.</p>
                   )}
                 </>
               )}
             </div>
-          </section>
+          </main>
 
-          <form className="composer" onSubmit={(event) => void sendMessage(event)} aria-labelledby="composer-heading">
+          <form className="composer" onSubmit={(event) => void sendMessage(event)} aria-label="Message" data-region="message">
             <label htmlFor="message-draft">
-              <span className="composer-heading" id="composer-heading">4. Message</span>
+              <span className="composer-heading">Message</span>
               <span className="help-text">Enter sends. Shift + Enter adds a new line.</span>
             </label>
             <textarea
@@ -499,29 +611,32 @@ export default function App() {
             />
             <div className="composer-actions">
               <span className="help-text">
-                {settings.autoApprove ? "Auto-approve is on: tool requests are approved automatically." : "Auto-approve is off: you will be asked before tools run."}
+                {state.busy
+                  ? `${providerName} is working… ${elapsed}s`
+                  : settings.autoApprove ? "Auto-approve is on: tool requests are approved automatically." : "Auto-approve is off: you will be asked before tools run."}
               </span>
               <div>
                 {state.busy && provider?.supportsCancel && (
                   <button type="button" className="danger-button" onClick={stop}>Stop</button>
                 )}{" "}
-                <button type="submit" disabled={!selectedSession || !draft.trim() || state.busy}>
+                <button type="submit" aria-disabled={!selectedSession || !draft.trim() || state.busy}>
                   {state.busy ? "Working…" : "Send message"}
                 </button>
               </div>
             </div>
           </form>
 
-          <section className="tools-panel" aria-labelledby="tools-heading" ref={toolsRef} onKeyDown={onToolsKeyDown}>
+          <aside className="tools-panel" aria-label="Tools" data-region="tools" ref={toolsRef} onKeyDown={onToolsKeyDown}>
             <div className="tools-header">
-              <h2 id="tools-heading">
-                <button ref={toolsButtonRef} type="button" className="tools-toggle" onClick={() => chooseCategory(activeCategory)}>
-                  5. Tools
+              <h2>
+                <button ref={toolsButtonRef} type="button" className="tools-toggle" aria-expanded={toolsOpen} aria-controls="tools-body" onClick={() => (toolsOpen ? setToolsOpen(false) : chooseCategory(activeCategory))}>
+                  Tools{toolsOpen ? "" : " (collapsed)"}
                 </button>
               </h2>
-              <p className="help-text">Left/right changes category; up/down moves between actions; Enter activates; Escape returns here.</p>
+              <p className="visually-hidden" id="tools-help">Left and right change category; up and down move between actions; Enter activates; Escape returns to the Tools heading.</p>
             </div>
-            <div className="tool-tabs" role="tablist" aria-label="Tools categories">
+            <div id="tools-body" hidden={!toolsOpen}>
+            <div className="tool-tabs" role="tablist" aria-label="Tools categories" aria-describedby="tools-help">
               {categories.map((item) => (
                 <button
                   key={item.id}
@@ -621,25 +736,8 @@ export default function App() {
                 </div>
               )}
             </section>
-          </section>
-
-          <section className="tools-panel" aria-labelledby="settings-heading" ref={settingsRegionRef}>
-            <h2 id="settings-heading">6. Settings</h2>
-            <div className="settings-list">
-              <label>
-                <input type="checkbox" checked={settings.autoApprove} onChange={(event) => changeSettings({ autoApprove: event.target.checked })} />
-                Auto-approve tool requests (GitHub Copilot)
-              </label>
-              <label>
-                <input type="checkbox" checked={settings.showThoughts} onChange={(event) => changeSettings({ showThoughts: event.target.checked })} />
-                Show the agent’s thinking in the conversation
-              </label>
-              <label>
-                <input type="checkbox" checked={settings.showToolDetails} onChange={(event) => changeSettings({ showToolDetails: event.target.checked })} />
-                Show tool input and output in the conversation
-              </label>
             </div>
-          </section>
+          </aside>
         </div>
       </div>
 
@@ -647,6 +745,58 @@ export default function App() {
         <p role="status" aria-live="polite">{status}</p>
         <p className="visually-hidden" role="status" aria-live="polite">{announcement}</p>
       </footer>
-    </main>
+
+      <dialog ref={preferencesRef} className="preferences" aria-labelledby="preferences-heading">
+        <h2 id="preferences-heading">Preferences</h2>
+        <div className="settings-list">
+          <label>
+            <input type="checkbox" checked={settings.autoApprove} onChange={(event) => changeSettings({ autoApprove: event.target.checked })} />
+            Auto-approve tool requests (GitHub Copilot)
+          </label>
+          <label>
+            <input type="checkbox" checked={settings.showThoughts} onChange={(event) => changeSettings({ showThoughts: event.target.checked })} />
+            Show the agent’s thinking in the conversation
+          </label>
+          <label>
+            <input type="checkbox" checked={settings.showToolDetails} onChange={(event) => changeSettings({ showToolDetails: event.target.checked })} />
+            Show tool activity (tool names, input and output) in the conversation
+          </label>
+        </div>
+
+        <h3>Appearance</h3>
+        <div className="theme-grid">
+          <label>
+            Color scheme
+            <select value={settings.theme.preset} onChange={(event) => changeTheme({ preset: event.target.value, colors: {} })}>
+              {Object.entries(presets).map(([id, item]) => (
+                <option key={id} value={id}>{item.name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Text size ({Math.round(settings.theme.fontScale * 100)}%)
+            <input type="range" min="0.8" max="2" step="0.05" value={settings.theme.fontScale} onChange={(event) => changeTheme({ fontScale: Number(event.target.value) })} />
+          </label>
+          <label>
+            Font family (blank for system font)
+            <input type="text" value={settings.theme.fontFamily} onChange={(event) => changeTheme({ fontFamily: event.target.value })} placeholder="Atkinson Hyperlegible, sans-serif" />
+          </label>
+        </div>
+        <h3>Colors</h3>
+        <div className="theme-grid">
+          {(Object.keys(colorLabels) as (keyof ThemeColors)[]).map((key) => (
+            <label key={key}>
+              {colorLabels[key]}
+              <input type="color" value={resolveColors(settings.theme)[key]} onChange={(event) => changeTheme({ colors: { ...settings.theme.colors, [key]: event.target.value } })} />
+            </label>
+          ))}
+        </div>
+        <p className="help-text contrast-note">
+          Contrast: text on background {contrast(resolveColors(settings.theme).text, resolveColors(settings.theme).bg).toFixed(1)}:1, secondary text on panels {contrast(resolveColors(settings.theme).muted, resolveColors(settings.theme).surface).toFixed(1)}:1, text on accent {contrast(resolveColors(settings.theme)["on-accent"], resolveColors(settings.theme).accent).toFixed(1)}:1. WCAG AA needs 4.5:1.
+        </p>
+        <button type="button" className="secondary-button" onClick={() => changeTheme({ colors: {} })}>Reset colors to the scheme</button>{" "}
+        <button type="button" onClick={() => preferencesRef.current?.close()}>Close</button>
+      </dialog>
+    </div>
   );
 }

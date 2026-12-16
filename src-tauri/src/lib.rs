@@ -296,9 +296,86 @@ async fn api_request(
 #[tauri::command]
 fn select_folder() -> Option<String> {
     rfd::FileDialog::new()
-        .set_title("Choose an OpenCode project folder")
+        .set_title("Open a project folder")
         .pick_folder()
         .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn create_project_folder() -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Choose where to store the new project, and name its folder")
+        .set_file_name("New project")
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    if path.exists() && !path.is_dir() {
+        return Err("A file with that name already exists.".to_string());
+    }
+    fs::create_dir_all(&path).map_err(|error| format!("Could not create the project folder: {error}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[derive(Serialize)]
+struct ArchivedSession {
+    id: String,
+    title: String,
+    updated: Option<i64>,
+}
+
+fn session_cwd(copilot_home: &Path, id: &str) -> Option<String> {
+    let text = fs::read_to_string(copilot_home.join("session-state").join(id).join("workspace.yaml")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("cwd:"))
+        .map(|value| value.trim().trim_matches('"').trim_matches('\'').to_string())
+}
+
+/// Chats archived in the GitHub Copilot app; read-only, and empty if the app's database is absent.
+#[tauri::command]
+fn list_archived_copilot_sessions(directory: String) -> Vec<ArchivedSession> {
+    let Some(home) = home_dir().map(|home| home.join(".copilot")) else {
+        return Vec::new();
+    };
+    let Ok(connection) = rusqlite::Connection::open_with_flags(
+        home.join("data.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = connection
+        .prepare("SELECT id, title, updated_at FROM sessions WHERE archived_at IS NOT NULL ORDER BY updated_at DESC")
+    else {
+        return Vec::new();
+    };
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.flatten()
+        .filter(|(id, _, _)| session_cwd(&home, id).as_deref() == Some(directory.as_str()))
+        .map(|(id, title, updated)| ArchivedSession {
+            id,
+            title: title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| "Untitled chat".to_string()),
+            updated: updated.and_then(|value| parse_utc(value.split('.').next().unwrap_or(""))),
+        })
+        .collect()
+}
+
+// "YYYY-MM-DDTHH:MM:SS" (UTC) to Unix milliseconds.
+fn parse_utc(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once('T')?;
+    let mut d = date.split('-').map(|part| part.parse::<i64>());
+    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut t = time.split(':').map(|part| part.parse::<i64>());
+    let (hour, minute, second) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + hour * 3600 + minute * 60 + second) * 1000)
 }
 
 fn projects_file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -437,6 +514,8 @@ pub fn run() {
             ensure_server,
             api_request,
             select_folder,
+            create_project_folder,
+            list_archived_copilot_sessions,
             list_saved_projects,
             save_project,
             read_project_instructions,
