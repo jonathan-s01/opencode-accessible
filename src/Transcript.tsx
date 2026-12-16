@@ -199,7 +199,7 @@ export function Transcript({
   providerName: string;
   settings: Settings;
   /** Typing while reading goes to the message box without moving focus out of the conversation. */
-  onType(key: string, shift: boolean): void;
+  onType(key: string, shift: boolean, alt: boolean): void;
   onNotice(text: string): void;
   onOpenLink(url: string): void;
   ref?: Ref<TranscriptHandle>;
@@ -249,7 +249,7 @@ export function Transcript({
       const element = root.current;
       if (!element) return;
       element.focus({ preventScroll: true });
-      const target = element.querySelector<HTMLElement>(".message:last-of-type h3") ?? element;
+      const target = ([...element.querySelectorAll<HTMLElement>(".assistant-message h3")].at(-1) ?? [...element.querySelectorAll<HTMLElement>(".message h3")].at(-1)) ?? element;
       const selection = window.getSelection();
       const range = document.createRange();
       range.setStart(target, 0);
@@ -354,7 +354,7 @@ export function Transcript({
     const typing = (event.key.length === 1 && !(event.key === " " && event.altKey) && !event.altKey) || event.key === "Enter" || event.key === "Backspace";
     if (typing) {
       event.preventDefault();
-      onType(event.key, event.shiftKey);
+      onType(event.key, event.shiftKey, event.altKey);
       return;
     }
     if (event.key === "Enter" || event.key === "Backspace" || event.key === "Delete" || event.key.length === 1) {

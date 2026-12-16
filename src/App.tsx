@@ -35,6 +35,14 @@ function sortProjects(projects: Project[]) {
 
 const noop = () => undefined;
 
+const PUNCTUATION: Record<string, string> = {
+  ",": "comma", ".": "period", "!": "exclamation", "?": "question mark", ";": "semicolon", ":": "colon",
+  "'": "apostrophe", '"': "quote", "-": "dash", "_": "underscore", "(": "open paren", ")": "close paren",
+  "[": "open bracket", "]": "close bracket", "{": "open brace", "}": "close brace", "/": "slash", "\\": "backslash",
+  "@": "at", "#": "pound", "$": "dollar", "%": "percent", "&": "and", "*": "star", "+": "plus", "=": "equals",
+  "<": "less than", ">": "greater than", "~": "tilde", "`": "backtick", "^": "caret", "|": "bar",
+};
+
 export default function App() {
   const [settings, setSettings] = useState<Settings>(defaultSettings);
   const settingsRef = useRef(settings);
@@ -68,6 +76,24 @@ export default function App() {
   const setAnnouncement = useCallback((text: string) => {
     announceFlip.current = !announceFlip.current;
     setAnnouncementText(announceFlip.current ? text : `${text}\u200b`);
+  }, []);
+
+  const audio = useRef<AudioContext | null>(null);
+  // A short low tone confirms a deletion faster than speech.
+  const deleteTone = useCallback((long: boolean) => {
+    const context = (audio.current ??= new AudioContext());
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = long ? 110 : 160;
+    gain.gain.setValueAtTime(0.25, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.09);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.1);
+  }, []);
+
+  const speakTyped = useCallback((text: string) => {
+    void invoke("speak", { text });
   }, []);
 
   const project = projects.find((item) => projectKey(item) === selectedProject);
@@ -394,21 +420,32 @@ export default function App() {
     }
   }
 
-  function typeFromConversation(key: string, shift: boolean) {
+  function typeFromConversation(key: string, shift: boolean, alt: boolean) {
     if (!selectedSession) return;
     if (key === "Enter") {
-      if (shift) setDraft((current) => `${current}\n`);
-      else if (draft.trim()) composerRef.current?.form?.requestSubmit();
+      if (shift) {
+        setDraft((current) => `${current}\n`);
+        speakTyped("new line");
+      } else if (draft.trim()) composerRef.current?.form?.requestSubmit();
       else setAnnouncement("Can't send: the message is empty.");
       return;
     }
     if (key === "Backspace") {
-      setAnnouncement(draft ? `Deleted ${draft.at(-1) === "\n" ? "new line" : draft.at(-1)}` : "Message is empty");
+      if (!draft) return speakTyped("Message is empty");
+      if (alt) {
+        deleteTone(true);
+        setDraft(draft.replace(/\s*\S*$/, ""));
+        return;
+      }
+      deleteTone(false);
       setDraft((current) => current.slice(0, -1));
       return;
     }
     setDraft((current) => current + key);
-    setAnnouncement(key === " " ? "space" : key);
+    if (key !== " ") return speakTyped(PUNCTUATION[key] ?? key);
+    // A space ends a word: speak that word, or "space" when there isn't one.
+    const word = draft.split(/\s+/).at(-1);
+    speakTyped(word && !/\s$/.test(draft) ? word : "space");
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {

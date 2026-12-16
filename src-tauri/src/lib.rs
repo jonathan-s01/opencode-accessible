@@ -293,6 +293,37 @@ async fn api_request(
     Ok(value)
 }
 
+/// Speaks straight through VoiceOver at high priority, so fast typing interrupts itself instead of queuing.
+#[tauri::command]
+fn speak(app: AppHandle, text: String) {
+    #[cfg(target_os = "macos")]
+    let _ = app.run_on_main_thread(move || {
+        use objc2::runtime::AnyObject;
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{
+            NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+            NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey, NSApplication,
+        };
+        use objc2_foundation::{NSDictionary, NSNumber, NSString};
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let application = NSApplication::sharedApplication(mtm);
+        let message = NSString::from_str(&text);
+        let priority = NSNumber::new_isize(90);
+        unsafe {
+            let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+            let values: [&AnyObject; 2] = [&message, &priority];
+            let info = NSDictionary::from_slices(&keys, &values);
+            NSAccessibilityPostNotificationWithUserInfo(
+                &application,
+                NSAccessibilityAnnouncementRequestedNotification,
+                Some(&info),
+            );
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, text);
+}
+
 #[tauri::command]
 fn open_link(url: String) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -585,6 +616,7 @@ pub fn run() {
             api_request,
             select_folder,
             open_link,
+            speak,
             create_project_folder,
             list_archived_copilot_sessions,
             copilot_session_stats,
