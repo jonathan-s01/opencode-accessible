@@ -119,10 +119,22 @@ export default function App() {
   const lastFocus = useRef<Partial<Record<RegionId, HTMLElement>>>({});
   const actions = useRef<Record<string, () => void>>({});
   const [docs, setDocs] = useState<Doc[]>([]);
-  const [activeTab, setActiveTab] = useState("chat");
+  const [chosenTab, setActiveTab] = useState("chat");
   const docsOpen = useRef(false);
   const closeArmed = useRef("");
-  docsOpen.current = docs.length > 0;
+  const agentDocs: Doc[] = state.subagents.map((agent) => {
+    const text = [
+      `# ${agent.name}`,
+      `${agent.type ? `${agent.type} subagent. ` : ""}Status: ${agent.status}.`,
+      agent.prompt && `## Prompt\n\n${agent.prompt}`,
+      agent.tools.length > 0 && `## Tool activity\n\n${agent.tools.map((tool) => `- ${tool.title}, ${tool.status}`).join("\n")}`,
+      `## Output\n\n${agent.output || "Nothing yet."}`,
+    ].filter(Boolean).join("\n\n");
+    return { path: `agent:${agent.id}`, name: `Subagent ${agent.name}, ${agent.status.replace("_", " ")}`, text, saved: text, editing: false, readOnly: true };
+  });
+  const allDocs = [...docs, ...agentDocs];
+  const activeTab = allDocs.some((doc) => doc.path === chosenTab) ? chosenTab : "chat";
+  docsOpen.current = allDocs.length > 0;
   const [elapsed, setElapsed] = useState(0);
   const [pendingOpen, setPendingOpen] = useState("");
 
@@ -189,8 +201,16 @@ export default function App() {
     }
     let active = true;
     setStatus(`Loading chats from ${provider.name}…`);
-    provider
-      .listSessions(directory)
+    // A first listing is occasionally empty while the agent is still warming up, so empty results are retried.
+    const list = async () => {
+      let found = await provider.listSessions(directory);
+      for (let attempt = 0; attempt < 2 && active && found.length === 0; attempt++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        if (active) found = await provider.listSessions(directory);
+      }
+      return found;
+    };
+    list()
       .then((next) => {
         if (!active) return;
         setSessions(next);
@@ -619,12 +639,12 @@ export default function App() {
     if (picked) void openTarget(picked);
   }
 
-  const tabPaths = ["chat", ...docs.map((doc) => doc.path)];
-  const current = docs.find((doc) => doc.path === activeTab);
+  const tabPaths = ["chat", ...allDocs.map((doc) => doc.path)];
+  const current = allDocs.find((doc) => doc.path === activeTab);
 
   function goToTab(index: number) {
     const path = tabPaths[((index % tabPaths.length) + tabPaths.length) % tabPaths.length];
-    const label = path === "chat" ? "Chat" : docs.find((doc) => doc.path === path)?.name;
+    const label = path === "chat" ? "Chat" : allDocs.find((doc) => doc.path === path)?.name;
     setAnnouncement(`${label}, tab ${tabPaths.indexOf(path) + 1} of ${tabPaths.length}`);
     activateTab(path);
   }
@@ -646,6 +666,7 @@ export default function App() {
 
   function closeTab() {
     if (!current) return;
+    if (current.readOnly) return setAnnouncement("Subagent tabs close when you switch chats.");
     if (current.text !== current.saved && closeArmed.current !== current.path) {
       closeArmed.current = current.path;
       return setAnnouncement(`${current.name} has unsaved changes. Command S saves; Command W again closes without saving.`);
@@ -661,8 +682,8 @@ export default function App() {
   actions.current = {
     newTab: () => void invoke("new_window", { asTab: true }),
     pickDocument: () => void pickDocument(),
-    toggleEdit: () => current && updateDoc(current.path, { editing: !current.editing }),
-    saveDoc: () => void saveDoc(),
+    toggleEdit: () => current && !current.readOnly && updateDoc(current.path, { editing: !current.editing }),
+    saveDoc: () => !current?.readOnly && void saveDoc(),
     closeTab,
     prevTab: () => goToTab(tabPaths.indexOf(activeTab) - 1),
     nextTab: () => goToTab(tabPaths.indexOf(activeTab) + 1),
@@ -772,10 +793,10 @@ export default function App() {
                 </p>
               )}
             </div>
-            {docs.length > 0 && (
+            {allDocs.length > 0 && (
               <div role="tablist" aria-label="Open items" className="doc-tabs">
                 {tabPaths.map((path, index) => {
-                  const doc = docs.find((item) => item.path === path);
+                  const doc = allDocs.find((item) => item.path === path);
                   return (
                     <button key={path} type="button" role="tab" aria-selected={path === activeTab} tabIndex={path === activeTab ? 0 : -1} onClick={() => goToTab(index)}>
                       {doc ? `${doc.name}${doc.text !== doc.saved ? " (unsaved)" : ""}${doc.editing ? " (editing)" : ""}` : "Chat"}
@@ -784,7 +805,7 @@ export default function App() {
                 })}
               </div>
             )}
-            {docs.map((doc) => (
+            {allDocs.map((doc) => (
               <div key={doc.path} className="conversation-content" hidden={activeTab !== doc.path}>
                 <DocumentView doc={doc} active={activeTab === doc.path} onChange={(text) => updateDoc(doc.path, { text })} onNotice={setAnnouncement} onOpenLink={(target) => void openTarget(target)} />
               </div>

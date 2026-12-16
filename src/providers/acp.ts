@@ -228,7 +228,7 @@ export class AcpProvider extends SessionStore implements Provider {
     const meta = this.metaFor(sessionId, directory);
     if (this.getState(sessionId).loaded) return;
     meta.lastChunk = null;
-    this.update(sessionId, (state) => ({ ...state, messages: [], loaded: false }));
+    this.update(sessionId, (state) => ({ ...state, messages: [], subagents: [], loaded: false }));
     const result: Json = await this.client.request("session/load", { sessionId, cwd: directory, mcpServers: [] });
     this.applySessionSetup(sessionId, result);
     this.update(sessionId, (state) => ({ ...state, loaded: true }));
@@ -340,12 +340,60 @@ export class AcpProvider extends SessionStore implements Provider {
     };
   }
 
+  /** Updates tagged with a subagent's id (or the call that launches one) go to that subagent instead of the main reply. */
+  private routeSubagent(state: SessionState, update: Json): SessionState | null {
+    const kind = update.sessionUpdate;
+    const tagged: string | undefined = update._meta?.["github.com/copilot"]?.agentId;
+    const raw = update.rawInput;
+    if (kind === "tool_call" && raw?.agent_type) {
+      const launched = {
+        id: String(update.toolCallId),
+        name: String(raw.name ?? update.title ?? "Subagent"),
+        type: String(raw.agent_type),
+        prompt: String(raw.prompt ?? ""),
+        status: String(update.status ?? "pending"),
+        tools: [],
+        output: "",
+      };
+      return { ...state, subagents: [...state.subagents.filter((item) => item.id !== launched.id), launched] };
+    }
+    if (kind === "tool_call_update" && state.subagents.some((item) => item.id === String(update.toolCallId))) {
+      const status = update.status ? String(update.status) : undefined;
+      return {
+        ...state,
+        subagents: state.subagents.map((item) => (item.id === String(update.toolCallId) && status ? { ...item, status } : item)),
+      };
+    }
+    if (!tagged || !["agent_message_chunk", "tool_call", "tool_call_update"].includes(kind)) return tagged && kind === "agent_thought_chunk" ? state : null;
+    let index = state.subagents.findIndex((item) => item.agentId === tagged);
+    if (index < 0) index = state.subagents.findIndex((item) => !item.agentId && item.status !== "completed" && item.status !== "failed");
+    let subagents = state.subagents;
+    if (index < 0) {
+      subagents = [...subagents, { id: tagged, name: "Subagent", type: "", prompt: "", status: "in_progress", tools: [], output: "" }];
+      index = subagents.length - 1;
+    }
+    const current = subagents[index];
+    const next = { ...current, agentId: tagged };
+    if (kind === "agent_message_chunk" && update.content?.type === "text") next.output += String(update.content.text);
+    if (kind === "tool_call") next.tools = [...next.tools.filter((tool) => tool.id !== String(update.toolCallId)), { id: String(update.toolCallId), title: String(update.title ?? "Tool"), status: String(update.status ?? "pending") }];
+    if (kind === "tool_call_update") next.tools = next.tools.map((tool) => (tool.id === String(update.toolCallId) ? { ...tool, title: update.title ? String(update.title) : tool.title, status: update.status ? String(update.status) : tool.status } : tool));
+    return { ...state, subagents: subagents.map((item, i) => (i === index ? next : item)) };
+  }
+
   private handleNotification(method: string, params: Json) {
     if (method !== "session/update" || !params?.sessionId) return;
     const sessionId = String(params.sessionId);
     const update = params.update;
     if (!update) return;
     const loaded = this.getState(sessionId).loaded;
+
+    const routed = this.routeSubagent(this.getState(sessionId), update);
+    if (routed) {
+      this.update(sessionId, () => routed);
+      // A tagged update belongs only to the subagent; the launching call still shows in the main reply.
+      if (!(update.sessionUpdate === "tool_call" && update.rawInput?.agent_type) && update.sessionUpdate !== "tool_call_update") return;
+      if (update.sessionUpdate === "tool_call_update" && (update._meta?.["github.com/copilot"]?.agentId)) return;
+    } else if (update._meta?.["github.com/copilot"]?.agentId && update.sessionUpdate === "agent_thought_chunk") return;
 
     switch (update.sessionUpdate) {
       case "user_message_chunk":

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef } from "react";
 import type { KeyboardEvent } from "react";
 import { useReadingKeys } from "./reading";
 
-export type Doc = { path: string; name: string; text: string; saved: string; editing: boolean };
+export type Doc = { path: string; name: string; text: string; saved: string; editing: boolean; readOnly?: boolean };
 
 /** A file shown as a read-only text area with the same quick keys as the conversation, or a plain editor in edit mode. */
 export function DocumentView({

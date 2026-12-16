@@ -50,8 +50,22 @@ export type PermissionRequest = {
   choices: PermissionChoice[];
 };
 
+export type Subagent = {
+  /** Tool call that launched it. */
+  id: string;
+  /** The agent's own id, learned from its first tagged update. */
+  agentId?: string;
+  name: string;
+  type: string;
+  prompt: string;
+  status: string;
+  tools: { id: string; title: string; status: string }[];
+  output: string;
+};
+
 export type SessionState = {
   messages: ChatMessage[];
+  subagents: Subagent[];
   busy: boolean;
   loaded: boolean;
   options: ConfigOption[];
@@ -87,6 +101,7 @@ export const defaultSettings: Settings = {
 
 export const emptySessionState: SessionState = {
   messages: [],
+  subagents: [],
   busy: false,
   loaded: false,
   options: [],
