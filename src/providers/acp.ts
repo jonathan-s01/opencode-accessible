@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AcpClient } from "./acpClient";
 import { SessionStore } from "./store";
 import type {
@@ -142,7 +143,7 @@ export class AcpProvider extends SessionStore implements Provider {
     super();
     this.id = config.id;
     this.name = config.name;
-    this.client = new AcpClient(`acp-${config.id}`, config.command, config.args);
+    this.client = new AcpClient(`acp-${config.id}-${getCurrentWindow().label}`, config.command, config.args);
     this.client.onNotification = (method, params) => this.handleNotification(method, params);
     this.client.onRequest = (method, params) => this.handleRequest(method, params);
     this.client.onExit = () => this.handleExit();

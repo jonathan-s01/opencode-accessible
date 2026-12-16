@@ -293,6 +293,79 @@ async fn api_request(
     Ok(value)
 }
 
+/// Which window (tab) has each chat open, so a chat is only ever open in one place.
+#[derive(Default)]
+struct OpenChats(Mutex<std::collections::HashMap<String, String>>);
+
+/// Claims a chat for a window; if another window has it, that window is brought forward and the claim fails.
+#[tauri::command]
+fn claim_chat(app: AppHandle, chats: State<'_, OpenChats>, window: tauri::WebviewWindow, chat: String, bring: bool) -> Result<(), String> {
+    let mut open = chats.0.lock().map_err(|_| "Chat state is unavailable.".to_string())?;
+    if let Some(owner) = open.get(&chat).filter(|owner| **owner != window.label()) {
+        if let Some(other) = app.get_webview_window(owner) {
+            if bring {
+                let _ = other.set_focus();
+                return Err("That chat is open in another tab, so I switched to it.".into());
+            }
+            return Err("That chat is open in another tab. Press Enter to switch to it.".into());
+        }
+    }
+    open.retain(|_, owner| owner != window.label());
+    open.insert(chat, window.label().to_string());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn native_window(window: &tauri::WebviewWindow) -> Option<&'static objc2_app_kit::NSWindow> {
+    window.ns_window().ok().map(|pointer| unsafe { &*(pointer as *const objc2_app_kit::NSWindow) })
+}
+
+/// Opens another window of the app, as a native macOS tab next to the current one when `as_tab` is set.
+#[tauri::command]
+async fn new_window(app: AppHandle, window: tauri::WebviewWindow, as_tab: bool) -> Result<(), String> {
+    let label = format!("w{}", Uuid::new_v4().simple());
+    let created = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("OpenCode Accessible")
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(760.0, 560.0)
+        .tabbing_identifier("opencode-accessible")
+        .build()
+        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    if as_tab {
+        let (from, to) = (window.clone(), created.clone());
+        let _ = app.run_on_main_thread(move || {
+            use objc2_app_kit::NSWindowOrderingMode;
+            if let (Some(current), Some(next)) = (native_window(&from), native_window(&to)) {
+                current.addTabbedWindow_ordered(next, NSWindowOrderingMode::Above);
+                next.makeKeyAndOrderFront(None);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, as_tab);
+    Ok(())
+}
+
+/// Switches to the nth tab (1-based) of this window's tab group.
+#[tauri::command]
+fn select_tab(app: AppHandle, window: tauri::WebviewWindow, number: usize) {
+    #[cfg(target_os = "macos")]
+    {
+        let from = window.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(group) = native_window(&from).and_then(|current| current.tabGroup()) {
+                let windows = group.windows();
+                if let Some(target) = number.checked_sub(1).and_then(|index| windows.iter().nth(index)) {
+                    group.setSelectedWindow(Some(&target));
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, window, number);
+}
+
 /// Speaks straight through VoiceOver at high priority, so fast typing interrupts itself instead of queuing.
 #[tauri::command]
 fn speak(app: AppHandle, text: String) {
@@ -669,11 +742,24 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
         .manage(agent::Agents::default())
+        .manage(OpenChats::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let label = window.label().to_string();
+                window.state::<agent::Agents>().stop_window(&label);
+                if let Ok(mut open) = window.state::<OpenChats>().0.lock() {
+                    open.retain(|_, owner| *owner != label);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             ensure_server,
             api_request,
             select_folder,
             open_target,
+            claim_chat,
+            new_window,
+            select_tab,
             resolve_path,
             read_document,
             write_document,

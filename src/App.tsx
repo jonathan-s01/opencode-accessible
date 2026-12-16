@@ -137,6 +137,17 @@ export default function App() {
   );
   const activeCategory = categories.some((item) => item.id === category) ? category : categories[0].id;
 
+  // Other windows may have changed settings since this one last saved them.
+  useEffect(() => {
+    const reload = () => {
+      invoke<Partial<Settings>>("load_settings")
+        .then((saved) => setSettings((current) => (JSON.stringify({ ...defaultSettings, ...saved }) === JSON.stringify(current) ? current : { ...defaultSettings, ...saved })))
+        .catch(() => undefined);
+    };
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, []);
+
   useEffect(() => {
     let active = true;
     invoke<Partial<Settings>>("load_settings")
@@ -203,12 +214,14 @@ export default function App() {
   useEffect(() => {
     if (!provider || !directory || !selectedSession) return;
     let active = true;
-    provider.openSession(directory, selectedSession).catch((error: unknown) => active && setStatus(String(error)));
+    invoke("claim_chat", { chat: selectedSession, bring: pendingOpen === selectedSession })
+      .then(() => (active ? provider.openSession(directory, selectedSession) : undefined))
+      .catch((error: unknown) => active && (setStatus(String(error)), setAnnouncement(String(error))));
     return () => {
       active = false;
       provider.closeSession(selectedSession);
     };
-  }, [provider, directory, selectedSession]);
+  }, [provider, directory, selectedSession]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (pendingOpen && pendingOpen === selectedSession && state.loaded) {
@@ -271,7 +284,7 @@ export default function App() {
         const key = event.key.toLowerCase();
         const tabKeys: Record<string, string> = { e: "toggleEdit", s: "saveDoc", w: "closeTab", "[": "prevTab", "]": "nextTab" };
         const tabKey = docsOpen.current ? (/^[1-9]$/.test(key) ? `tab${key}` : tabKeys[key]) : "";
-        const run = key === "n" ? (event.shiftKey ? "newProject" : "newChat") : key === "o" ? (event.shiftKey ? "openFolder" : "pickDocument") : key === "," ? "preferences" : tabKey && !event.shiftKey ? tabKey : "";
+        const run = key === "n" ? (event.shiftKey ? "newProject" : "newChat") : key === "o" ? (event.shiftKey ? "openFolder" : "pickDocument") : key === "," ? "preferences" : key === "t" ? "newTab" : tabKey && !event.shiftKey ? tabKey : "";
         if (run) {
           event.preventDefault();
           if (preferencesRef.current?.open) return;
@@ -279,6 +292,16 @@ export default function App() {
           else actions.current[run]?.();
           return;
         }
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && /^Digit[1-9]$/.test(event.code)) {
+        event.preventDefault();
+        void invoke("select_tab", { number: Number(event.code.slice(5)) });
+        return;
+      }
+      if (event.metaKey && !event.ctrlKey && event.altKey && event.code === "KeyN") {
+        event.preventDefault();
+        void invoke("new_window", { asTab: false });
+        return;
       }
       const match = /^Digit([1-9])$/.exec(event.code);
       if (!rightOptionDown || !event.altKey || !match || Number(match[1]) > regions.length) return;
@@ -636,6 +659,7 @@ export default function App() {
   }
 
   actions.current = {
+    newTab: () => void invoke("new_window", { asTab: true }),
     pickDocument: () => void pickDocument(),
     toggleEdit: () => current && updateDoc(current.path, { editing: !current.editing }),
     saveDoc: () => void saveDoc(),

@@ -272,6 +272,22 @@ pub fn agent_send(state: State<'_, Agents>, id: String, line: String) -> Result<
         .map_err(|error| format!("Could not send to the agent: {error}"))
 }
 
+impl Agents {
+    /// Stops every agent whose id ends with `-{label}`, i.e. the ones started by a window that has closed.
+    pub fn stop_window(&self, label: &str) {
+        let suffix = format!("-{label}");
+        if let Ok(mut processes) = self.processes.lock() {
+            let ids: Vec<String> = processes.keys().filter(|id| id.ends_with(&suffix)).cloned().collect();
+            for id in ids {
+                if let Some(mut process) = processes.remove(&id) {
+                    let _ = process.child.kill();
+                    let _ = process.child.wait();
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn agent_stop(state: State<'_, Agents>, id: String) {
     if let Ok(mut processes) = state.processes.lock() {
