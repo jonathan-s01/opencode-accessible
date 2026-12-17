@@ -7,7 +7,7 @@ import { DocumentView } from "./DocumentView";
 import type { Doc } from "./DocumentView";
 import { Transcript } from "./Transcript";
 import type { TranscriptHandle } from "./Transcript";
-import { AcpProvider, copilotAgent } from "./providers/acp";
+import { AcpProvider, claudeAgent, copilotAgent } from "./providers/acp";
 import { OpenCodeProvider } from "./providers/opencode";
 import { defaultSettings, emptySessionState } from "./providers/types";
 import { applyTheme, colorLabels, contrast, presets, resolveColors } from "./theme";
@@ -53,6 +53,7 @@ export default function App() {
   const providers = useMemo<Record<string, Provider>>(
     () => ({
       copilot: new AcpProvider(copilotAgent, () => settingsRef.current.autoApprove),
+      claude: new AcpProvider(claudeAgent, () => settingsRef.current.autoApprove),
       opencode: new OpenCodeProvider(),
     }),
     [],
@@ -1000,7 +1001,7 @@ export default function App() {
         <div className="settings-list">
           <label>
             <input type="checkbox" checked={settings.autoApprove} onChange={(event) => changeSettings({ autoApprove: event.target.checked })} />
-            Auto-approve tool requests (GitHub Copilot)
+            Auto-approve tool requests (GitHub Copilot and Claude Code)
           </label>
           <label>
             <input type="checkbox" checked={settings.showThoughts} onChange={(event) => changeSettings({ showThoughts: event.target.checked })} />

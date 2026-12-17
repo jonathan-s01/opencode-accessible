@@ -37,6 +37,14 @@ export const copilotAgent: AcpAgentConfig = {
   args: ["--acp"],
 };
 
+/** Claude Code through the Agent Client Protocol adapter: `npm install -g @agentclientprotocol/claude-agent-acp`. It uses your existing Claude Code login. */
+export const claudeAgent: AcpAgentConfig = {
+  id: "claude",
+  name: "Claude Code",
+  command: "claude-agent-acp",
+  args: [],
+};
+
 let counter = 0;
 const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${counter++}`;
 
