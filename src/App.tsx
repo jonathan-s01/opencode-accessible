@@ -289,6 +289,12 @@ export default function App() {
     }
   }, [pendingOpen, state.loaded, selectedSession]);
 
+  // Sending starts a turn and a finished reply ends one; both bring the newest text into view without moving focus.
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => transcriptRef.current?.scrollToEnd());
+    return () => window.cancelAnimationFrame(frame);
+  }, [state.busy]);
+
   const wasBusy = useRef(false);
   useEffect(() => {
     if (state.busy !== wasBusy.current) {

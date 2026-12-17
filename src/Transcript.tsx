@@ -5,7 +5,7 @@ import type { KeyboardEvent, Ref } from "react";
 import { useReadingKeys } from "./reading";
 import type { Block, ChatMessage, Settings } from "./providers/types";
 
-export type TranscriptHandle = { focusLatest(): void; restore(): void };
+export type TranscriptHandle = { focusLatest(): void; restore(): void; scrollToEnd(): void };
 
 function offsetIn(root: Node, node: Node, offset: number) {
   const range = document.createRange();
@@ -219,7 +219,7 @@ export function Transcript({
     setVersion((current) => current + 1);
   }
 
-  const handle = useRef<TranscriptHandle>({ focusLatest() {}, restore() {} });
+  const handle = useRef<TranscriptHandle>({ focusLatest() {}, restore() {}, scrollToEnd() {} });
   useImperativeHandle(ref, () => (handle.current = {
     focusLatest() {
       const element = root.current;
@@ -233,6 +233,9 @@ export function Transcript({
       selection?.removeAllRanges();
       selection?.addRange(range);
       target.scrollIntoView({ block: "nearest" });
+    },
+    scrollToEnd() {
+      root.current?.lastElementChild?.scrollIntoView({ block: "end" });
     },
     restore() {
       const element = root.current;
