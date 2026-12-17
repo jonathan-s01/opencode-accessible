@@ -253,7 +253,7 @@ export class AcpProvider extends SessionStore implements Provider {
       blocks: [{ type: "text", text }],
     };
     meta.lastChunk = "user";
-    this.update(sessionId, (state) => ({ ...state, busy: true, messages: [...state.messages, user] }));
+    this.update(sessionId, (state) => ({ ...state, busy: true, failed: false, messages: [...state.messages, user] }));
     try {
       const result: Json = await this.client.request("session/prompt", {
         sessionId,
@@ -265,6 +265,7 @@ export class AcpProvider extends SessionStore implements Provider {
       else if (reason === "refusal") this.addNote(sessionId, "The agent declined to continue.");
     } catch (error) {
       this.addNote(sessionId, `Error: ${error instanceof Error ? error.message : String(error)}`);
+      this.update(sessionId, (state) => ({ ...state, failed: true }));
       throw error;
     } finally {
       meta.lastChunk = null;

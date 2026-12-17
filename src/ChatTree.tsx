@@ -1,10 +1,33 @@
 import { useImperativeHandle, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, Ref } from "react";
-import type { SessionInfo } from "./providers/types";
+import { useEffect } from "react";
+import type { KeyboardEvent, MouseEvent, Ref } from "react";
+import type { ChatStatus, SessionInfo } from "./providers/types";
 
-export type ChatTreeHandle = { focus(): void };
+export type ChatTreeHandle = { focus(): void; focusChat(id: string): void };
 
-type Node = { id: string; label: string; level: number; group?: boolean; children: Node[]; parent?: Node };
+export type ChatMenuItem = { id: string; label: string; disabled?: boolean; run(): void };
+
+type TreeNode = { id: string; label: string; level: number; group?: boolean; pinned?: boolean; children: TreeNode[]; parent?: TreeNode };
+
+const STATUS_TEXT: Record<ChatStatus, string> = {
+  working: "Working",
+  waiting: "Waiting on you",
+  done: "Done and unread",
+  idle: "Idle",
+  error: "Error",
+};
+
+/** The spoken name of a chat: title, then pinned, status and time, so VoiceOver reads them with the item. */
+export function chatLabel(item: SessionInfo) {
+  const parts = [item.title];
+  if (item.pinned) parts.push("pinned");
+  if (item.hidden) parts.push("hidden");
+  if (item.status) parts.push(STATUS_TEXT[item.status]);
+  if (item.unread && item.status !== "done") parts.push("unread");
+  const time = readableTime(item.updated);
+  if (time) parts.push(time);
+  return parts.join(", ");
+}
 
 const ARCHIVE = "group:archived";
 
@@ -16,14 +39,13 @@ function readableTime(timestamp?: number) {
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(date);
 }
 
-function buildTree(sessions: SessionInfo[]): Node[] {
-  const nodes = new Map<string, Node>();
+function buildTree(sessions: SessionInfo[]): TreeNode[] {
+  const nodes = new Map<string, TreeNode>();
   for (const item of sessions) {
-    const time = readableTime(item.updated);
-    nodes.set(item.id, { id: item.id, label: time ? `${item.title}, ${time}` : item.title, level: 1, children: [] });
+    nodes.set(item.id, { id: item.id, label: chatLabel(item), level: 1, pinned: item.pinned, children: [] });
   }
-  const roots: Node[] = [];
-  const archived: Node[] = [];
+  const roots: TreeNode[] = [];
+  const archived: TreeNode[] = [];
   for (const item of sessions) {
     const node = nodes.get(item.id)!;
     const parent = item.parentId && item.parentId !== item.id ? nodes.get(item.parentId) : undefined;
@@ -34,12 +56,18 @@ function buildTree(sessions: SessionInfo[]): Node[] {
       (item.archived ? archived : roots).push(node);
     }
   }
+  const pinnedFirst = (list: TreeNode[]) => {
+    list.sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
+    list.forEach((node) => pinnedFirst(node.children));
+  };
+  pinnedFirst(roots);
+  pinnedFirst(archived);
   if (archived.length) {
-    const group: Node = { id: ARCHIVE, label: `Archived chats, ${archived.length}`, level: 1, group: true, children: archived };
+    const group: TreeNode = { id: ARCHIVE, label: `Archived chats, ${archived.length}`, level: 1, group: true, children: archived };
     for (const node of archived) node.parent = group;
     roots.push(group);
   }
-  const setLevel = (node: Node, level: number) => {
+  const setLevel = (node: TreeNode, level: number) => {
     node.level = level;
     node.children.forEach((child) => setLevel(child, level + 1));
   };
@@ -53,22 +81,27 @@ export function ChatTree({
   selected,
   onSelect,
   onOpen,
+  menuItems,
   ref,
 }: {
   sessions: SessionInfo[];
   selected: string;
   onSelect(id: string): void;
   onOpen(id: string): void;
+  menuItems(session: SessionInfo): ChatMenuItem[];
   ref?: Ref<ChatTreeHandle>;
 }) {
   const roots = useMemo(() => buildTree(sessions), [sessions]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [focusedId, setFocusedId] = useState("");
   const tree = useRef<HTMLUListElement>(null);
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number; items: ChatMenuItem[] } | null>(null);
+  const menuRef = useRef<HTMLUListElement>(null);
+  const sessionById = useMemo(() => new Map(sessions.map((item) => [item.id, item])), [sessions]);
 
   const byId = useMemo(() => {
-    const map = new Map<string, Node>();
-    const walk = (node: Node) => {
+    const map = new Map<string, TreeNode>();
+    const walk = (node: TreeNode) => {
       map.set(node.id, node);
       node.children.forEach(walk);
     };
@@ -84,8 +117,8 @@ export function ChatTree({
   }, [expanded, byId, selected]);
 
   const visible = useMemo(() => {
-    const list: Node[] = [];
-    const walk = (node: Node) => {
+    const list: TreeNode[] = [];
+    const walk = (node: TreeNode) => {
       list.push(node);
       if (open.has(node.id)) node.children.forEach(walk);
     };
@@ -95,14 +128,14 @@ export function ChatTree({
 
   const current = visible.find((node) => node.id === focusedId) ?? visible.find((node) => node.id === selected) ?? visible[0];
 
-  function focusNode(node: Node | undefined) {
+  function focusNode(node: TreeNode | undefined) {
     if (!node) return;
     setFocusedId(node.id);
     if (!node.group) onSelect(node.id);
     window.requestAnimationFrame(() => tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(node.id)}"]`)?.focus());
   }
 
-  function toggle(node: Node, next: boolean) {
+  function toggle(node: TreeNode, next: boolean) {
     setExpanded((previous) => {
       const copy = new Set(previous);
       if (next) copy.add(node.id);
@@ -115,10 +148,94 @@ export function ChatTree({
     focus() {
       tree.current?.querySelector<HTMLElement>('[tabindex="0"]')?.focus();
     },
+    focusChat(id: string) {
+      window.requestAnimationFrame(() => {
+        const target = tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`);
+        (target ?? tree.current?.querySelector<HTMLElement>('[tabindex="0"]'))?.focus();
+      });
+    },
   }));
 
+  function openMenu(node: TreeNode, point?: { x: number; y: number }) {
+    const session = sessionById.get(node.id);
+    if (!session || node.group) return;
+    const element = tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(node.id)}"]`);
+    const box = element?.getBoundingClientRect();
+    setFocusedId(node.id);
+    setMenu({ id: node.id, x: point?.x ?? (box?.left ?? 0) + 24, y: point?.y ?? (box?.bottom ?? 0), items: menuItems(session) });
+  }
+
+  function closeMenu(returnFocus: boolean) {
+    const id = menu?.id;
+    setMenu(null);
+    if (returnFocus && id) window.requestAnimationFrame(() => tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`)?.focus());
+  }
+
+  useEffect(() => {
+    if (!menu) return;
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const away = (event: Event) => {
+      if (!menuRef.current?.contains(event.target as globalThis.Node)) setMenu(null);
+    };
+    window.addEventListener("pointerdown", away, true);
+    window.addEventListener("blur", away);
+    return () => {
+      window.removeEventListener("pointerdown", away, true);
+      window.removeEventListener("blur", away);
+    };
+  }, [menu]);
+
+  function onMenuKeyDown(event: KeyboardEvent<HTMLUListElement>) {
+    if (!menu || event.metaKey || event.ctrlKey || event.altKey) return;
+    const entries = [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+    const index = entries.indexOf(document.activeElement as HTMLElement);
+    const move = (to: number) => entries[(to + entries.length) % entries.length]?.focus();
+    switch (event.key) {
+      case "ArrowDown":
+        move(index + 1);
+        break;
+      case "ArrowUp":
+        move(index - 1);
+        break;
+      case "Home":
+        move(0);
+        break;
+      case "End":
+        move(entries.length - 1);
+        break;
+      case "Escape":
+      case "Tab":
+        closeMenu(true);
+        break;
+      case "Enter":
+      case " ":
+        entries[index]?.click();
+        break;
+      default: {
+        if (event.key.length !== 1 || event.shiftKey) return;
+        const letter = event.key.toLowerCase();
+        const next = [...entries.slice(index + 1), ...entries.slice(0, index + 1)].find((entry) => entry.textContent?.toLowerCase().startsWith(letter));
+        next?.focus();
+      }
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function runMenuItem(item: ChatMenuItem) {
+    if (item.disabled) return;
+    closeMenu(true);
+    item.run();
+  }
+
   function onKeyDown(event: KeyboardEvent<HTMLUListElement>) {
-    if (!current || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!current) return;
+    if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+      openMenu(current);
+      event.preventDefault();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
     const index = visible.indexOf(current);
     const hasChildren = current.children.length > 0;
     switch (event.key) {
@@ -162,7 +279,7 @@ export function ChatTree({
 
   if (!visible.length) return <p className="empty-state">No chats in this project</p>;
 
-  const renderNode = (node: Node): React.ReactNode => {
+  const renderNode = (node: TreeNode): React.ReactNode => {
     const isOpen = open.has(node.id);
     return (
       <li
@@ -184,6 +301,14 @@ export function ChatTree({
             if (node.group) toggle(node, !isOpen);
           }}
           onDoubleClick={() => !node.group && onOpen(node.id)}
+          onContextMenu={(event: MouseEvent) => {
+            if (node.group) return;
+            event.preventDefault();
+            (event.currentTarget as HTMLElement).focus();
+            // VoiceOver's menu key arrives as a context-menu event without a pointer position.
+            openMenu(node, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : undefined);
+          }}
+          aria-haspopup={node.group ? undefined : "menu"}
         >
           <span className="tree-arrow" aria-hidden="true">{node.children.length ? (isOpen ? "▾" : "▸") : ""}</span>
           <span className="tree-label">{node.label}</span>
@@ -194,8 +319,28 @@ export function ChatTree({
   };
 
   return (
-    <ul ref={tree} role="tree" aria-label="Chats in this project" className="chat-tree" onKeyDown={onKeyDown}>
-      {roots.map(renderNode)}
-    </ul>
+    <>
+      <ul ref={tree} role="tree" aria-label="Chats in this project" className="chat-tree" onKeyDown={onKeyDown}>
+        {roots.map(renderNode)}
+      </ul>
+      {menu && (
+        <ul
+          ref={menuRef}
+          role="menu"
+          aria-label={`Actions for ${byId.get(menu.id)?.label ?? "chat"}`}
+          className="context-menu"
+          style={{ left: Math.min(menu.x, window.innerWidth - 260), top: Math.min(menu.y, window.innerHeight - menu.items.length * 36 - 16) }}
+          onKeyDown={onMenuKeyDown}
+        >
+          {menu.items.map((item, position) => (
+            <li key={item.id} role="none">
+              <div role="menuitem" tabIndex={position === 0 ? 0 : -1} aria-disabled={item.disabled || undefined} className="context-menu-item" onClick={() => runMenuItem(item)}>
+                {item.label}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 }

@@ -193,11 +193,18 @@ export class OpenCodeProvider extends SessionStore implements Provider {
     if (meta) meta.timer = undefined;
   }
 
+  async deleteSession(sessionId: string) {
+    await this.request(`/api/session/${encodeURIComponent(sessionId)}`, "DELETE");
+  }
+
   async send(_directory: string, sessionId: string, text: string) {
-    this.update(sessionId, (state) => ({ ...state, busy: true }));
+    this.update(sessionId, (state) => ({ ...state, busy: true, failed: false }));
     try {
       await this.request(`/api/session/${encodeURIComponent(sessionId)}/prompt`, "POST", { text });
       await this.refresh(sessionId);
+    } catch (error) {
+      this.update(sessionId, (state) => ({ ...state, failed: true }));
+      throw error;
     } finally {
       this.update(sessionId, (state) => ({ ...state, busy: false }));
     }
