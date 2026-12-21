@@ -316,6 +316,72 @@ fn claim_chat(app: AppHandle, chats: State<'_, OpenChats>, window: tauri::Webvie
     Ok(())
 }
 
+/// Lets go of a chat this window had open, so another window can open it.
+#[tauri::command]
+fn release_chat(chats: State<'_, OpenChats>, window: tauri::WebviewWindow, chat: String) {
+    if let Ok(mut open) = chats.0.lock() {
+        if open.get(&chat).is_some_and(|owner| owner == window.label()) {
+            open.remove(&chat);
+        }
+    }
+}
+
+fn safe_chat_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Finds a Claude Code transcript (`<id>.jsonl`) in one of the project folders under `root`.
+fn find_claude_transcript(root: &Path, id: &str) -> Option<PathBuf> {
+    if !safe_chat_id(id) {
+        return None;
+    }
+    fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(format!("{id}.jsonl")))
+        .find(|path| path.is_file() && !path.is_symlink())
+}
+
+/// Moves a Claude Code transcript to the Trash. Returns false when no transcript was found.
+#[tauri::command]
+fn trash_claude_chat(id: String) -> Result<bool, String> {
+    let Some(root) = home_dir().map(|home| home.join(".claude").join("projects")) else {
+        return Ok(false);
+    };
+    let Some(file) = find_claude_transcript(&root, &id) else {
+        return Ok(false);
+    };
+    trash::delete(&file).map_err(|error| format!("Could not move the transcript to the Trash: {error}"))?;
+    Ok(true)
+}
+
+/// Shows where a chat lives in Finder: its transcript or session folder when it has one, else the project folder.
+#[tauri::command]
+fn reveal_chat(provider: String, id: String, directory: String) -> Result<String, String> {
+    if !safe_chat_id(&id) {
+        return Err("That chat ID is not valid.".into());
+    }
+    let home = home_dir().ok_or("Could not find the home folder.")?;
+    let (target, exact) = match provider.as_str() {
+        "claude" => (find_claude_transcript(&home.join(".claude").join("projects"), &id), true),
+        "copilot" => (Some(home.join(".copilot").join("session-state").join(&id)).filter(|path| path.is_dir()), true),
+        _ => (None, false),
+    };
+    let (path, exact) = match target {
+        Some(path) => (path, exact),
+        None => (PathBuf::from(&directory), false),
+    };
+    if !path.exists() {
+        return Err("Nothing to reveal: that location no longer exists.".into());
+    }
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    Ok(if exact { "Revealed the chat in Finder.".into() } else { "This chat has no file of its own, so I revealed the project folder.".into() })
+}
+
 #[cfg(target_os = "macos")]
 fn native_window(window: &tauri::WebviewWindow) -> Option<&'static objc2_app_kit::NSWindow> {
     window.ns_window().ok().map(|pointer| unsafe { &*(pointer as *const objc2_app_kit::NSWindow) })
@@ -323,9 +389,13 @@ fn native_window(window: &tauri::WebviewWindow) -> Option<&'static objc2_app_kit
 
 /// Opens another window of the app, as a native macOS tab next to the current one when `as_tab` is set.
 #[tauri::command]
-async fn new_window(app: AppHandle, window: tauri::WebviewWindow, as_tab: bool) -> Result<(), String> {
+async fn new_window(app: AppHandle, window: tauri::WebviewWindow, as_tab: bool, open: Option<String>) -> Result<(), String> {
     let label = format!("w{}", Uuid::new_v4().simple());
-    let created = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+    let page = match open {
+        Some(chat) => format!("index.html?open={}", url::form_urlencoded::byte_serialize(chat.as_bytes()).collect::<String>()),
+        None => "index.html".to_string(),
+    };
+    let created = tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(page.into()))
         .title("OpenCode Accessible")
         .inner_size(1180.0, 780.0)
         .min_inner_size(760.0, 560.0)
@@ -765,6 +835,9 @@ pub fn run() {
             open_target,
             claim_chat,
             new_window,
+            release_chat,
+            trash_claude_chat,
+            reveal_chat,
             select_tab,
             resolve_path,
             read_document,
@@ -800,7 +873,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{instructions_path, resolve_path, valid_api_path};
+    use super::{find_claude_transcript, instructions_path, resolve_path, valid_api_path};
     use std::fs;
 
     #[cfg(unix)]
@@ -853,5 +926,17 @@ mod tests {
         symlink(outside, project.join("AGENTS.md")).expect("create symlink");
 
         assert!(instructions_path(&project.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn claude_transcripts_are_found_only_by_safe_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("-Users-me-project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("abc-123.jsonl"), "{}").unwrap();
+        assert_eq!(find_claude_transcript(root.path(), "abc-123"), Some(project.join("abc-123.jsonl")));
+        assert_eq!(find_claude_transcript(root.path(), "missing"), None);
+        assert_eq!(find_claude_transcript(root.path(), "../abc-123"), None);
+        assert_eq!(find_claude_transcript(root.path(), ""), None);
     }
 }

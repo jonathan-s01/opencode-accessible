@@ -23,6 +23,27 @@ export type SessionInfo = {
   updated?: number;
   archived?: boolean;
   parentId?: string;
+  /** Set by the app from its own overrides and the live session state. */
+  pinned?: boolean;
+  hidden?: boolean;
+  unread?: boolean;
+  status?: ChatStatus;
+  /** Archived in the provider's own app, which this app can't change. */
+  archivedByProvider?: boolean;
+  archivedHere?: boolean;
+};
+
+export type ChatStatus = "working" | "waiting" | "done" | "idle" | "error";
+
+/** This app's own per-chat overrides; the providers' stores are never written. */
+export type ChatOverride = {
+  pinned?: boolean;
+  archived?: boolean;
+  hidden?: boolean;
+  unread?: boolean;
+  title?: string;
+  /** Empty string detaches the chat from its parent. */
+  parentId?: string;
 };
 
 export type ConfigChoice = { value: string; name: string; description?: string };
@@ -67,6 +88,8 @@ export type SessionState = {
   messages: ChatMessage[];
   subagents: Subagent[];
   busy: boolean;
+  /** The last turn ended in an error. */
+  failed?: boolean;
   loaded: boolean;
   options: ConfigOption[];
   commands: SlashCommand[];
@@ -87,6 +110,10 @@ export type Settings = {
   theme: ThemeSettings;
   /** App to open each kind of target with; blank means the in-app view for Markdown and the system default otherwise. */
   openers: Record<OpenerKind, string>;
+  /** Play a sound when a chat finishes, needs you, or fails. */
+  sounds: boolean;
+  /** Overrides keyed by provider and chat id, as `provider:id`. */
+  chats: Record<string, ChatOverride>;
 };
 
 export type OpenerKind = "link" | "markdown" | "pdf" | "other";
@@ -97,6 +124,8 @@ export const defaultSettings: Settings = {
   showToolDetails: false,
   theme: defaultTheme,
   openers: { link: "", markdown: "", pdf: "", other: "" },
+  sounds: true,
+  chats: {},
 };
 
 export const emptySessionState: SessionState = {
@@ -122,6 +151,8 @@ export interface Provider {
   /** Load history and start keeping the session current. */
   openSession(directory: string, sessionId: string): Promise<void>;
   closeSession(sessionId: string): void;
+  /** Really delete a chat in the backend, when it supports that. */
+  deleteSession?(sessionId: string): Promise<void>;
   getState(sessionId: string): SessionState;
   send(directory: string, sessionId: string, text: string): Promise<void>;
   cancel(sessionId: string): Promise<void>;

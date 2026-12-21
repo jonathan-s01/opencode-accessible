@@ -762,3 +762,38 @@ h2 {
   gap: 0.5rem;
   align-items: center;
 }
+
+.context-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 14rem;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  color: var(--text);
+  background: var(--surface);
+  border: 2px solid var(--accent);
+  border-radius: 0.45rem;
+}
+
+.context-menu-item {
+  padding: 0.45rem 0.7rem;
+  border-radius: 0.3rem;
+  cursor: pointer;
+}
+
+.context-menu-item:focus,
+.context-menu-item:hover {
+  color: var(--on-accent);
+  background: var(--accent);
+  outline: none;
+}
+
+.context-menu-item[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.context-menu-item[aria-disabled="true"]:focus {
+  color: var(--on-accent);
+}

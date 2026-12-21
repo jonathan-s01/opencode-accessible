@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { ChatTree } from "./ChatTree";
-import type { ChatTreeHandle } from "./ChatTree";
+import type { ChatMenuItem, ChatTreeHandle } from "./ChatTree";
+import { ChatDialog } from "./ChatDialog";
 import { DocumentView } from "./DocumentView";
 import type { Doc } from "./DocumentView";
 import { Transcript } from "./Transcript";
@@ -15,7 +16,7 @@ import { defaultSettings, emptySessionState } from "./providers/types";
 import { applyTheme, colorLabels, contrast, presets, resolveColors } from "./theme";
 import type { CopilotStats } from "./providers/types";
 import type { ThemeColors, ThemeSettings } from "./theme";
-import type { Project, Provider, SessionInfo, Settings } from "./providers/types";
+import type { ChatOverride, ChatStatus, Project, Provider, SessionInfo, Settings } from "./providers/types";
 
 // Landmark regions, in Right Option + number order. Preferences (6) and Usage statistics (7) open pop-in dialogs.
 const regions = [
@@ -38,6 +39,16 @@ function sortProjects(projects: Project[]) {
 }
 
 const noop = () => undefined;
+
+/** Set when this window was opened from another window's chat menu to show one chat. */
+const startup = (() => {
+  try {
+    const raw = new URLSearchParams(window.location.search).get("open");
+    return raw ? (JSON.parse(raw) as { provider: string; directory: string; chat: string }) : null;
+  } catch {
+    return null;
+  }
+})();
 
 const PUNCTUATION: Record<string, string> = {
   ",": "comma", ".": "period", "!": "exclamation", "?": "question mark", ";": "semicolon", ":": "colon",
@@ -63,7 +74,8 @@ export default function App() {
   const providerList = Object.values(providers);
 
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProject, setSelectedProject] = useState("");
+  const [selectedProject, setSelectedProject] = useState(() => (startup ? projectKey(startup) : ""));
+  const startupChat = useRef(startup?.chat ?? "");
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [selectedSession, setSelectedSession] = useState("");
   const [newFolderProvider, setNewFolderProvider] = useState("copilot");
@@ -95,6 +107,26 @@ export default function App() {
     oscillator.connect(gain).connect(context.destination);
     oscillator.start();
     oscillator.stop(context.currentTime + 0.1);
+  }, []);
+
+  const cue = useCallback((kind: "done" | "waiting" | "error") => {
+    if (!settingsRef.current.sounds) return;
+    const context = (audio.current ??= new AudioContext());
+    void context.resume();
+    const notes: [number, number, OscillatorType][] =
+      kind === "done" ? [[660, 0, "sine"], [880, 0.13, "sine"]] : kind === "waiting" ? [[784, 0, "triangle"], [784, 0.18, "triangle"], [988, 0.36, "triangle"]] : [[220, 0, "sawtooth"], [165, 0.2, "sawtooth"]];
+    for (const [frequency, delay, type] of notes) {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = context.currentTime + delay;
+      oscillator.type = type;
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.18, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.16);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.18);
+    }
   }, []);
 
   const speakTyped = useCallback((text: string) => {
@@ -171,7 +203,8 @@ export default function App() {
     (async () => {
       const saved = (await invoke<Project[]>("list_saved_projects").catch(() => [])) as Project[];
       if (!active) return;
-      setProjects(sortProjects(saved));
+      const known = startup && !saved.some((item) => projectKey(item) === projectKey(startup));
+      setProjects(sortProjects(known ? [...saved, { name: startup.directory.split("/").filter(Boolean).at(-1) ?? startup.directory, directory: startup.directory, provider: startup.provider }] : saved));
       setSelectedProject((current) => current || (saved[0] ? projectKey(saved[0]) : ""));
       setStatus(saved.length ? "Ready." : "Ready. Add a folder to begin.");
       if (await invoke<boolean>("agent_available", { command: "opencode" }).catch(() => false)) {
@@ -217,7 +250,12 @@ export default function App() {
       .then((next) => {
         if (!active) return;
         setSessions(next);
-        setSelectedSession((current) => (next.some((item) => item.id === current) ? current : next[0]?.id ?? ""));
+        const wanted = startupChat.current;
+        if (wanted && next.some((item) => item.id === wanted)) {
+          startupChat.current = "";
+          setSelectedSession(wanted);
+          setPendingOpen(wanted);
+        } else setSelectedSession((current) => (next.some((item) => item.id === current) ? current : next[0]?.id ?? ""));
         setStatus(`${next.length} ${next.length === 1 ? "chat" : "chats"}.`);
       })
       .catch((error: unknown) => active && setStatus(String(error)));
@@ -252,6 +290,12 @@ export default function App() {
       transcriptRef.current?.focusLatest();
     }
   }, [pendingOpen, state.loaded, selectedSession]);
+
+  // Sending starts a turn and a finished reply ends one; both bring the newest text into view without moving focus.
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => transcriptRef.current?.scrollToEnd());
+    return () => window.cancelAnimationFrame(frame);
+  }, [state.busy]);
 
   const wasBusy = useRef(false);
   useEffect(() => {
@@ -421,7 +465,8 @@ export default function App() {
   }
 
   function changeSettings(change: Partial<Settings>) {
-    const next = { ...settings, ...change };
+    const next = { ...settingsRef.current, ...change };
+    settingsRef.current = next;
     setSettings(next);
     invoke("save_settings", { settings: next }).catch((error: unknown) => setStatus(String(error)));
   }
@@ -430,6 +475,173 @@ export default function App() {
     setPendingOpen(session.id);
     setSessions((current) => [session, ...current.filter((item) => item.id !== session.id)]);
     setSelectedSession(session.id);
+  }
+
+  function patchChat(id: string, patch: Partial<ChatOverride>, providerId = provider?.id ?? "") {
+    const key = `${providerId}:${id}`;
+    const merged = Object.entries({ ...settingsRef.current.chats[key], ...patch }).filter(([name, value]) => value !== undefined && value !== false && (value !== "" || name === "parentId"));
+    const chats = { ...settingsRef.current.chats };
+    if (merged.length) chats[key] = Object.fromEntries(merged) as ChatOverride;
+    else delete chats[key];
+    changeSettings({ chats });
+  }
+
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const selectedRef = useRef(selectedSession);
+  selectedRef.current = selectedSession;
+  const [tick, setTick] = useState(0);
+  const seen = useRef(new Map<string, { busy: boolean; permissions: number }>());
+
+  // Chats this app has opened or seen this run are watched so finishing, waiting and failing are announced and sounded.
+  useEffect(() => {
+    if (!provider) return;
+    return provider.subscribe(() => {
+      for (const item of sessionsRef.current) {
+        const current = provider.getState(item.id);
+        if (current === emptySessionState) continue;
+        const key = `${provider.id}:${item.id}`;
+        const before = seen.current.get(key);
+        seen.current.set(key, { busy: current.busy, permissions: current.permissions.length });
+        if (!before) continue;
+        const here = item.id === selectedRef.current && document.hasFocus();
+        const name = settingsRef.current.chats[key]?.title || item.title;
+        if (before.busy && !current.busy) {
+          if (current.failed) {
+            cue("error");
+            if (!here) setAnnouncement(`${name} failed.`);
+          } else {
+            cue("done");
+            if (!here) {
+              patchChat(item.id, { unread: true }, provider.id);
+              setAnnouncement(`${name} finished.`);
+            }
+          }
+        } else if (current.permissions.length > before.permissions) {
+          cue("waiting");
+          if (!here) setAnnouncement(`${name} is waiting on you.`);
+        }
+      }
+      setTick((count) => count + 1);
+    });
+  }, [provider]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const displaySessions = useMemo<SessionInfo[]>(
+    () =>
+      sessions.map((item) => {
+        const override = settings.chats[`${provider?.id}:${item.id}`];
+        const live = provider ? provider.getState(item.id) : emptySessionState;
+        const status: ChatStatus | undefined =
+          live === emptySessionState ? undefined : live.permissions.length ? "waiting" : live.busy ? "working" : live.failed ? "error" : override?.unread ? "done" : "idle";
+        return {
+          ...item,
+          title: override?.title || item.title,
+          parentId: override?.parentId !== undefined ? override.parentId || undefined : item.parentId,
+          pinned: !!override?.pinned,
+          hidden: !!override?.hidden,
+          unread: !!override?.unread,
+          status,
+          archivedByProvider: !!item.archived,
+          archivedHere: !!override?.archived,
+          archived: !!(item.archived || override?.archived || override?.hidden),
+        };
+      }),
+    [sessions, settings.chats, provider, tick], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const [dialog, setDialog] = useState<{ kind: "rename" | "delete"; item: SessionInfo } | null>(null);
+
+  function openChat(id: string) {
+    setSelectedSession(id);
+    setPendingOpen(id);
+    if (settingsRef.current.chats[`${provider?.id}:${id}`]?.unread) patchChat(id, { unread: undefined });
+  }
+
+  async function openElsewhere(id: string, asTab: boolean) {
+    if (!provider || !directory) return;
+    try {
+      if (selectedSession === id) {
+        await invoke("release_chat", { chat: id });
+        setSelectedSession("");
+      }
+      await invoke("new_window", { asTab, open: JSON.stringify({ provider: provider.id, directory, chat: id }) });
+      setAnnouncement(`Opening the chat in a new ${asTab ? "tab" : "window"}.`);
+    } catch (error) {
+      setStatus(String(error));
+      setAnnouncement(String(error));
+    }
+  }
+
+  async function deleteChat(item: SessionInfo) {
+    if (!provider) return;
+    const id = item.id;
+    const forget = { pinned: undefined, archived: undefined, hidden: undefined, unread: undefined, title: undefined, parentId: undefined };
+    const remove = () => {
+      setSessions((current) => current.filter((entry) => entry.id !== id));
+      setSelectedSession((current) => (current === id ? "" : current));
+      patchChat(id, forget);
+    };
+    try {
+      if (provider.id === "claude") {
+        if (await invoke<boolean>("trash_claude_chat", { id })) {
+          remove();
+          setAnnouncement("Moved the chat's transcript to the Trash.");
+        } else {
+          patchChat(id, { hidden: true });
+          setAnnouncement("No transcript file was found, so the chat is hidden in this app instead.");
+        }
+      } else if (provider.deleteSession) {
+        try {
+          await provider.deleteSession(id);
+          remove();
+          setAnnouncement("Chat deleted.");
+        } catch (error) {
+          patchChat(id, { hidden: true });
+          setAnnouncement(`${provider.name} could not delete the chat (${String(error)}), so it is hidden in this app instead.`);
+        }
+      } else {
+        patchChat(id, { hidden: true });
+        setAnnouncement(`Chat hidden in this app. ${provider.name}'s own copy is unchanged. Unhide it from the Archived chats group.`);
+      }
+      deleteTone(true);
+    } catch (error) {
+      setStatus(String(error));
+      setAnnouncement(String(error));
+    }
+  }
+
+  function chatMenu(item: SessionInfo): ChatMenuItem[] {
+    const id = item.id;
+    const name = provider?.name ?? "the provider";
+    const hasParent = !!item.parentId && item.parentId !== id && sessions.some((entry) => entry.id === item.parentId);
+    const archive: ChatMenuItem = item.archivedHere
+      ? { id: "archive", label: "Unarchive", run: () => (patchChat(id, { archived: undefined }), setAnnouncement("Unarchived.")) }
+      : item.archivedByProvider
+        ? { id: "archive", label: `Unarchive (archived in ${name}; change it there)`, disabled: true, run: noop }
+        : { id: "archive", label: "Archive", run: () => (patchChat(id, { archived: true }), setAnnouncement("Archived in this app.")) };
+    return [
+      { id: "open", label: "Open", run: () => openChat(id) },
+      { id: "tab", label: "Open in new tab", run: () => void openElsewhere(id, true) },
+      { id: "window", label: "Open in new window", run: () => void openElsewhere(id, false) },
+      { id: "rename", label: "Rename…", run: () => setDialog({ kind: "rename", item }) },
+      { id: "pin", label: item.pinned ? "Unpin" : "Pin", run: () => (patchChat(id, { pinned: !item.pinned }), setAnnouncement(item.pinned ? "Unpinned." : "Pinned to the top.")) },
+      archive,
+      { id: "unread", label: item.unread ? "Mark as read" : "Mark as unread", run: () => (patchChat(id, { unread: !item.unread }), setAnnouncement(item.unread ? "Marked as read." : "Marked as unread.")) },
+      ...(hasParent ? [{ id: "detach", label: "Detach from parent chat", run: () => (patchChat(id, { parentId: "" }), setAnnouncement("Detached from its parent chat.")) }] : []),
+      {
+        id: "copy",
+        label: "Copy chat ID",
+        run: () => void navigator.clipboard.writeText(id).then(() => setAnnouncement("Chat ID copied."), () => setAnnouncement("Could not copy the chat ID.")),
+      },
+      {
+        id: "reveal",
+        label: "Reveal in Finder",
+        run: () => void invoke<string>("reveal_chat", { provider: provider?.id ?? "", id, directory }).then(setAnnouncement, (error: unknown) => setAnnouncement(String(error))),
+      },
+      item.hidden
+        ? { id: "delete", label: "Unhide", run: () => (patchChat(id, { hidden: undefined }), setAnnouncement("Chat unhidden.")) }
+        : { id: "delete", label: "Delete…", run: () => setDialog({ kind: "delete", item }) },
+    ];
   }
 
   async function addProjectAt(picked: string, verb: string) {
@@ -511,6 +723,7 @@ export default function App() {
     if (state.busy) return setAnnouncement(`Can't send: ${provider.name} is still working.`);
     if (!text) return setAnnouncement("Can't send: the message is empty.");
     setAnnouncement("Message sent.");
+    if (settingsRef.current.chats[`${provider.id}:${selectedSession}`]?.unread) patchChat(selectedSession, { unread: undefined });
     try {
       await provider.send(directory, selectedSession, text);
     } catch (error) {
@@ -708,7 +921,7 @@ export default function App() {
         if (projects.some((item) => projectKey(item) === command.id)) setSelectedProject(command.id);
         break;
       case "chat":
-        if (sessions.some((item) => item.id === command.id)) setSelectedSession(command.id);
+        if (sessions.some((item) => item.id === command.id)) openChat(command.id);
         break;
       case "newChat":
         void createChat();
@@ -739,7 +952,13 @@ export default function App() {
     () => ({
       projects: projects.map((item) => ({ id: projectKey(item), name: `${item.name}, ${providers[item.provider]?.name ?? item.provider}` })),
       project: selectedProject,
-      chats: sessions.filter((item) => !item.archived).map((item) => ({ id: item.id, name: item.title })),
+      chats: displaySessions
+        .filter((item) => !item.archived)
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+        .map((item) => ({
+          id: item.id,
+          name: [item.title, item.pinned && "pinned", item.status && { waiting: "waiting on you", working: "working", error: "failed", done: "finished, unread", idle: "" }[item.status]].filter(Boolean).join(", "),
+        })),
       chat: selectedSession,
       agent: providerName,
       messages: toRemoteMessages(state.messages, settings),
@@ -827,15 +1046,13 @@ export default function App() {
             </div>
             <ChatTree
               ref={sessionTree}
-              sessions={sessions}
+              sessions={displaySessions}
               selected={selectedSession}
               onSelect={setSelectedSession}
-              onOpen={(id) => {
-                setSelectedSession(id);
-                setPendingOpen(id);
-              }}
+              onOpen={openChat}
+              menuItems={chatMenu}
             />
-            <p className="help-text">Up and down choose a chat, right and left expand and collapse. Enter opens it in the conversation.</p>
+            <p className="help-text">Up and down choose a chat, right and left expand and collapse. Enter opens it in the conversation. Shift+F10 or the menu key opens its actions.</p>
           </nav>
         </div>
 
@@ -843,7 +1060,7 @@ export default function App() {
           <main className="conversation-panel" aria-label="Conversation" data-region="conversation">
             <div className="conversation-header">
               <div>
-                <h2>{sessions.find((item) => item.id === selectedSession)?.title ?? "Choose or create a chat"}</h2>
+                <h2>{displaySessions.find((item) => item.id === selectedSession)?.title ?? "Choose or create a chat"}</h2>
                 <p className="help-text">
                   {providerName}
                   {state.usage ? ` — context ${Math.round((state.usage.used / state.usage.size) * 100)}% used` : ""}
@@ -1044,9 +1261,39 @@ export default function App() {
         <p className="visually-hidden" role="status" aria-live={liveOff ? "off" : "polite"}>{announcement}</p>
       </footer>
 
+      {dialog && (
+        <ChatDialog
+          title={dialog.kind === "rename" ? "Rename chat" : `Delete “${dialog.item.title}”?`}
+          message={
+            dialog.kind === "rename"
+              ? "The new name is kept in this app only; the provider's own title is unchanged."
+              : provider?.id === "claude"
+                ? "This moves the chat's transcript file to the Trash. You can restore it from there."
+                : provider?.deleteSession
+                  ? `This permanently deletes the chat from ${provider.name}. It can't be undone.`
+                  : `This hides the chat in this app. ${provider?.name}'s own copy is not changed, and you can unhide it from the Archived chats group.`
+          }
+          confirmLabel={dialog.kind === "rename" ? "Rename" : "Delete"}
+          initialValue={dialog.kind === "rename" ? dialog.item.title : undefined}
+          onCancel={() => {
+            setDialog(null);
+            sessionTree.current?.focusChat(dialog.item.id);
+          }}
+          onConfirm={(value) => {
+            const { kind, item } = dialog;
+            setDialog(null);
+            if (kind === "rename") {
+              patchChat(item.id, { title: value === sessions.find((entry) => entry.id === item.id)?.title ? undefined : value });
+              setAnnouncement(`Renamed to ${value}.`);
+            } else void deleteChat(item);
+            sessionTree.current?.focusChat(item.id);
+          }}
+        />
+      )}
+
       <dialog ref={statsRef} className="preferences" aria-labelledby="stats-heading">
         <h2 id="stats-heading" tabIndex={-1}>Usage statistics</h2>
-        <p className="help-text">{providerName}, {sessions.find((item) => item.id === selectedSession)?.title ?? "no chat selected"}. Right Option 7 or Escape closes this.</p>
+        <p className="help-text">{providerName}, {displaySessions.find((item) => item.id === selectedSession)?.title ?? "no chat selected"}. Right Option 7 or Escape closes this.</p>
         <dl className="stats-list">
           {statRows.map(([label, value]) => (
             <div key={label} style={{ display: "contents" }} tabIndex={0} role="group" aria-label={`${label}: ${value}`}>
@@ -1064,6 +1311,10 @@ export default function App() {
           <label>
             <input type="checkbox" checked={settings.autoApprove} onChange={(event) => changeSettings({ autoApprove: event.target.checked })} />
             Auto-approve tool requests (GitHub Copilot and Claude Code)
+          </label>
+          <label>
+            <input type="checkbox" checked={settings.sounds} onChange={(event) => changeSettings({ sounds: event.target.checked })} />
+            Play a sound when a chat finishes, needs you, or fails
           </label>
           <label>
             <input type="checkbox" checked={settings.showThoughts} onChange={(event) => changeSettings({ showThoughts: event.target.checked })} />
