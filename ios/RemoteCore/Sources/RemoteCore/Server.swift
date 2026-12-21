@@ -22,20 +22,27 @@ public struct Server: Sendable {
     }
 
     /// Accepts what `tailscale serve` prints, with or without `https://`.
-    /// Plain http is refused except on this device, so the pairing code is never sent unencrypted.
+    /// Plain http is accepted only for this device and `.local` or private network addresses.
     public static func address(_ typed: String) -> URL? {
         var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return nil }
         if !text.contains("://") { text = "https://" + text }
         guard var parts = URLComponents(string: text), let host = parts.host, !host.isEmpty, !host.contains(" ") else { return nil }
         let scheme = parts.scheme?.lowercased()
-        guard scheme == "https" || (scheme == "http" && ["127.0.0.1", "localhost"].contains(host)) else { return nil }
+        guard scheme == "https" || (scheme == "http" && isLocal(host)) else { return nil }
         parts.path = ""
         parts.query = nil
         parts.fragment = nil
         parts.user = nil
         parts.password = nil
         return parts.url
+    }
+
+    private static func isLocal(_ host: String) -> Bool {
+        if host == "localhost" || host.lowercased().hasSuffix(".local") { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        guard parts.count == 4, host.split(separator: ".").count == 4 else { return false }
+        return parts[0] == 127 || parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))
     }
 
     private func request(_ path: String) -> URLRequest {

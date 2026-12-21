@@ -51,7 +51,9 @@ With a free account the app stops opening after 7 days; installing it again fixe
 
 The same address also serves a web version, which does not expire: open it in Safari, choose Share, then Add to Home Screen.
 
-The server listens on this Mac only; Tailscale makes it reachable inside your tailnet. Do not use `tailscale funnel`, which would put it on the public internet: anyone with the pairing code can run tools on the Mac.
+**Same Wi-Fi, without Tailscale:** turn on “Allow phones on this Wi-Fi network” in Preferences and open the `http://….local:8787` address shown there. This is not encrypted, so someone snooping on the network could capture the pairing code; use it only on a network you trust.
+
+Otherwise only the Mac itself may connect, and Tailscale makes it reachable inside your tailnet. Do not use `tailscale funnel`, which would put it on the public internet: anyone with the pairing code can run tools on the Mac.
 
 ## Keyboard and VoiceOver
 

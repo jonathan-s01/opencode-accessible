@@ -7,6 +7,10 @@ import Testing
     #expect(Server.address("https://mac.ts.net/x?y#z")?.absoluteString == "https://mac.ts.net")
     #expect(Server.address("http://127.0.0.1:8787")?.absoluteString == "http://127.0.0.1:8787")
     #expect(Server.address("http://mac.ts.net") == nil)
+    #expect(Server.address("http://my-mac.local:8787") != nil)
+    #expect(Server.address("http://192.168.2.30:8787") != nil)
+    #expect(Server.address("http://8.8.8.8") == nil)
+    #expect(Server.address("http://192.168.example.com") == nil)
     #expect(Server.address("") == nil)
     #expect(Server.address("not an address") == nil)
 }

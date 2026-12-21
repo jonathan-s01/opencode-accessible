@@ -74,7 +74,7 @@ export function useRemote(snapshot: () => unknown, onCommand: (command: RemoteCo
   });
 }
 
-type Status = { enabled: boolean; code: string; port: number };
+type Status = { enabled: boolean; code: string; port: number; lan: boolean; lan_address: string | null };
 
 export function RemotePreferences() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -84,8 +84,8 @@ export function RemotePreferences() {
     invoke<Status>("remote_status").then(setStatus).catch((error: unknown) => setNote(String(error)));
   }, []);
 
-  function configure(enabled: boolean, newCode = false) {
-    invoke<Status>("remote_configure", { enabled, newCode })
+  function configure(enabled: boolean, newCode = false, lan = status?.lan ?? false) {
+    invoke<Status>("remote_configure", { enabled, newCode, lan })
       .then((next) => {
         setStatus(next);
         setNote(newCode ? "New pairing code made. Enter it on the phone." : enabled ? "Phone remote on." : "Phone remote off.");
@@ -103,7 +103,15 @@ export function RemotePreferences() {
         </label>
         {status?.enabled && (
           <>
-            <p className="help-text">In Terminal, run once: <code>tailscale serve --bg {status.port}</code>. Then open the address it prints on your phone and enter the pairing code.</p>
+            <label>
+              <input type="checkbox" checked={status.lan} onChange={(event) => configure(true, false, event.target.checked)} />
+              Allow phones on this Wi-Fi network (not encrypted, use only on a network you trust)
+            </label>
+            <p className="help-text">
+              {status.lan
+                ? <>On a phone on the same network, open <code>{status.lan_address}</code> and enter the pairing code.</>
+                : <>Without that, the phone needs Tailscale: run <code>tailscale serve --bg {status.port}</code> once and open the address it prints.</>}
+            </p>
             <label>
               Pairing code
               <input type="text" readOnly value={status.code} onFocus={(event) => event.target.select()} />

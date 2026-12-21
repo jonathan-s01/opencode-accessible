@@ -1,7 +1,7 @@
 //! Phone remote: a small web server that shows the main window's chat on a phone and passes its commands back.
 //!
-//! It listens on 127.0.0.1 only. `tailscale serve` is what makes it reachable from a phone, over HTTPS and
-//! only inside the owner's tailnet. Every API call also needs the pairing code.
+//! By default only this Mac may connect (directly, or through `tailscale serve` or an SSH tunnel). The owner can
+//! also let devices on the local network connect, over unencrypted HTTP. Every API call needs the pairing code.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +25,9 @@ const LONG_POLL: Duration = Duration::from_secs(20);
 pub struct Config {
     enabled: bool,
     code: String,
+    /// Accept connections from other devices on the local network.
+    #[serde(default)]
+    lan: bool,
 }
 
 #[derive(Serialize)]
@@ -32,6 +35,8 @@ pub struct Status {
     enabled: bool,
     code: String,
     port: u16,
+    lan: bool,
+    lan_address: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,6 +89,10 @@ fn handle(mut request: Request, shared: &Shared, forward: &Forward) {
     };
     if !config.enabled {
         return reply(request, 503, "text/plain", "Phone remote is turned off on the Mac.");
+    }
+    let local = request.remote_addr().is_some_and(|peer| peer.ip().is_loopback());
+    if !local && !config.lan {
+        return reply(request, 403, "text/plain", "Connections from the local network are turned off on the Mac.");
     }
     if request.method() == &Method::Get {
         let file = match path {
@@ -151,7 +160,7 @@ fn start(app: &AppHandle, shared: &Arc<Shared>) -> Result<(), String> {
     if inner.listening || !inner.config.enabled {
         return Ok(());
     }
-    let server = Server::http(("127.0.0.1", PORT)).map_err(|e| format!("Could not start the phone remote on port {PORT}: {e}"))?;
+    let server = Server::http(("0.0.0.0", PORT)).map_err(|e| format!("Could not start the phone remote on port {PORT}: {e}"))?;
     let app = app.clone();
     serve(
         server,
@@ -178,8 +187,15 @@ pub fn restore(app: &AppHandle) {
     }
 }
 
+/// The Mac's `.local` name, which stays the same when its IP address changes.
+fn lan_address() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output().ok()?;
+    let name = String::from_utf8(output.stdout).ok()?.trim().to_lowercase();
+    (!name.is_empty()).then(|| format!("http://{name}.local:{PORT}"))
+}
+
 fn status_of(config: &Config) -> Status {
-    Status { enabled: config.enabled, code: config.code.clone(), port: PORT }
+    Status { enabled: config.enabled, code: config.code.clone(), port: PORT, lan: config.lan, lan_address: lan_address() }
 }
 
 #[tauri::command]
@@ -189,10 +205,11 @@ pub fn remote_status(remote: State<'_, Remote>) -> Result<Status, String> {
 }
 
 #[tauri::command]
-pub fn remote_configure(app: AppHandle, remote: State<'_, Remote>, enabled: bool, new_code: bool) -> Result<Status, String> {
+pub fn remote_configure(app: AppHandle, remote: State<'_, Remote>, enabled: bool, new_code: bool, lan: bool) -> Result<Status, String> {
     let config = {
         let mut inner = remote.0.inner.lock().map_err(|_| "Remote state is unavailable.")?;
         inner.config.enabled = enabled;
+        inner.config.lan = lan;
         if new_code || inner.config.code.is_empty() {
             inner.config.code = Uuid::new_v4().simple().to_string();
         }
@@ -239,7 +256,7 @@ mod tests {
     #[test]
     fn api_needs_the_pairing_code_and_the_switch() {
         let shared = Arc::new(Shared::default());
-        shared.inner.lock().unwrap().config = Config { enabled: true, code: "abc".into() };
+        shared.inner.lock().unwrap().config = Config { enabled: true, code: "abc".into(), lan: false };
         shared.inner.lock().unwrap().version = 1;
         let server = Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
