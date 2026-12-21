@@ -40,7 +40,7 @@ export function toRemoteMessages(messages: ChatMessage[], settings: Settings) {
     id: message.id,
     role: message.role,
     blocks: message.blocks.flatMap((block): Record<string, string>[] => {
-      if (block.type === "text") return [{ type: "html", html: html(block.text) }];
+      if (block.type === "text") return [{ type: "html", html: html(block.text), text: block.text }];
       if (block.type === "thought") return settings.showThoughts ? [{ type: "note", text: `Thinking: ${block.text}` }] : [];
       if (block.type === "tool") return [{ type: "tool", title: `${block.title}, ${block.status}`, detail: block.detail?.slice(0, DETAIL_LIMIT) ?? "" }];
       if (block.type === "plan") return [{ type: "note", text: `Plan:\n${block.entries.map((e) => `${e.content} (${e.status})`).join("\n")}` }];

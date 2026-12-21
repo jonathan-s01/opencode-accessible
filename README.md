@@ -35,8 +35,21 @@ See and control the app from a phone. It shows the first window: projects, chats
 1. Install Tailscale on the Mac and phone, signed in to the same account.
 2. In the Mac app, open Preferences and turn on Phone remote.
 3. In Terminal, run `tailscale serve --bg 8787` and note the `https://…ts.net` address it prints.
-4. On the iPhone, open that address in Safari, choose Share, then Add to Home Screen.
-5. Open it from the Home Screen and paste the pairing code.
+4. Install the iPhone app (below), open it, and enter that address and the pairing code.
+
+### iPhone app
+
+The native app is in `ios/`. It needs Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and an Apple Account signed in to Xcode.
+
+```sh
+cd ios
+DEVELOPMENT_TEAM=<your team id> xcodegen generate
+open AgentRemote.xcodeproj   # choose your iPhone, then press Command-R
+```
+
+With a free account the app stops opening after 7 days; installing it again fixes that and keeps the pairing. Test its logic with `swift test` in `ios/RemoteCore`.
+
+The same address also serves a web version, which does not expire: open it in Safari, choose Share, then Add to Home Screen.
 
 The server listens on this Mac only; Tailscale makes it reachable inside your tailnet. Do not use `tailscale funnel`, which would put it on the public internet: anyone with the pairing code can run tools on the Mac.
 

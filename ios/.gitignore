@@ -1,0 +1,4 @@
+AgentRemote.xcodeproj
+build/
+RemoteCore/.build/
+App/Info.plist
