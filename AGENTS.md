@@ -14,6 +14,7 @@ Screen reader users, especially VoiceOver on macOS, and the owner, Jonathan. Acc
 
 - `src/App.tsx` is the whole UI; `src/main.tsx` mounts it; `src/styles.css` is the styling.
 - `src-tauri/src/lib.rs` (commands, spawning and supervising OpenCode) and `main.rs`; config in `src-tauri/tauri.conf.json` and `src-tauri/capabilities/`.
+- `src-tauri/src/remote.rs` (phone remote server), `src-tauri/remote/` (the phone page) and `src/remote.tsx` (what the desktop shares with it). Keep the server on 127.0.0.1.
 - `README.md` documents keyboard shortcuts (Right Option + 1-5 focuses Projects, Chats, Conversation, Message, Tools).
 - `dist/`, `node_modules/`, `src-tauri/target/` are generated. Do not edit or commit them.
 

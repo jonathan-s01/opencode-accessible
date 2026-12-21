@@ -9,6 +9,8 @@ import { Transcript } from "./Transcript";
 import type { TranscriptHandle } from "./Transcript";
 import { AcpProvider, claudeAgent, copilotAgent } from "./providers/acp";
 import { OpenCodeProvider } from "./providers/opencode";
+import { RemotePreferences, toRemoteMessages, useRemote } from "./remote";
+import type { RemoteCommand } from "./remote";
 import { defaultSettings, emptySessionState } from "./providers/types";
 import { applyTheme, colorLabels, contrast, presets, resolveColors } from "./theme";
 import type { CopilotStats } from "./providers/types";
@@ -504,21 +506,26 @@ export default function App() {
     speakTyped(word && !/\s$/.test(draft) ? word : "space");
   }
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const text = draft.trim();
+  async function deliver(text: string, onFail?: () => void) {
     if (!provider || !selectedSession) return setAnnouncement("Can't send: choose or create a chat first.");
     if (state.busy) return setAnnouncement(`Can't send: ${provider.name} is still working.`);
     if (!text) return setAnnouncement("Can't send: the message is empty.");
-    setDraft("");
     setAnnouncement("Message sent.");
     try {
       await provider.send(directory, selectedSession, text);
     } catch (error) {
-      setDraft((current) => current || text);
+      onFail?.();
       setStatus(String(error));
       setAnnouncement(`Message failed: ${String(error)}`);
     }
+  }
+
+  async function sendMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = draft.trim();
+    const sendable = provider && selectedSession && !state.busy && text;
+    if (sendable) setDraft("");
+    await deliver(text, () => setDraft((current) => current || text));
   }
 
   async function chooseOption(optionId: string, value: string, name: string) {
@@ -692,6 +699,61 @@ export default function App() {
     newChat: () => void createChat(), newProject: () => void newProject(), openFolder: () => void openFolder() };
 
   const providerName = provider?.name ?? "Agent";
+
+  function onRemoteCommand(command: RemoteCommand) {
+    // Anything aimed at a chat is dropped if the Mac has moved to a different one since the phone last looked.
+    if ("session" in command && command.session !== selectedSession) return setStatus("The chat changed on the Mac. Try again.");
+    switch (command.type) {
+      case "project":
+        if (projects.some((item) => projectKey(item) === command.id)) setSelectedProject(command.id);
+        break;
+      case "chat":
+        if (sessions.some((item) => item.id === command.id)) setSelectedSession(command.id);
+        break;
+      case "newChat":
+        void createChat();
+        break;
+      case "send":
+        void deliver(command.text.trim(), () => setDraft((current) => current || command.text));
+        break;
+      case "stop":
+        stop();
+        break;
+      case "permission": {
+        const choice = state.permissions.find((item) => item.id === command.id)?.choices.find((item) => item.id === command.choice);
+        if (choice) void answerPermission(command.id, choice.id, choice.name);
+        break;
+      }
+      case "option": {
+        const choice = state.options.find((item) => item.id === command.id)?.choices.find((item) => item.value === command.value);
+        if (choice) void chooseOption(command.id, choice.value, choice.name);
+        break;
+      }
+      case "autoApprove":
+        changeSettings({ autoApprove: command.value === true });
+        break;
+    }
+  }
+
+  useRemote(
+    () => ({
+      projects: projects.map((item) => ({ id: projectKey(item), name: `${item.name}, ${providers[item.provider]?.name ?? item.provider}` })),
+      project: selectedProject,
+      chats: sessions.filter((item) => !item.archived).map((item) => ({ id: item.id, name: item.title })),
+      chat: selectedSession,
+      agent: providerName,
+      messages: toRemoteMessages(state.messages, settings),
+      busy: state.busy,
+      canStop: Boolean(provider?.supportsCancel),
+      permissions: state.permissions,
+      options: state.options,
+      commands: state.commands,
+      autoApprove: settings.autoApprove,
+      status,
+      colors: resolveColors(settings.theme),
+    }),
+    onRemoteCommand,
+  );
   const number = (value: number | null | undefined) => (value == null ? "not available" : value.toLocaleString());
   const contextUsed = state.usage?.used ?? stats?.contextTokens ?? null;
   const contextSize = state.usage?.size ?? stats?.contextLimit ?? null;
@@ -1012,6 +1074,8 @@ export default function App() {
             Show tool activity (tool names, input and output) in the conversation
           </label>
         </div>
+
+        <RemotePreferences />
 
         <h3>Open with</h3>
         <div className="settings-list">
