@@ -41,7 +41,8 @@ function changed(key, data) {
 
 function fill(select, items, value) {
   if (changed(select.id, [items, value])) {
-    select.replaceChildren(...items.map((item) => el("option", item.name, { value: item.id })));
+    const all = value ? items : [{ id: "", name: `Choose a ${select.id}` }, ...items];
+    select.replaceChildren(...all.map((item) => el("option", item.name, { value: item.id })));
     select.value = value;
   }
 }
