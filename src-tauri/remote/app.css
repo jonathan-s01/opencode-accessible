@@ -1,0 +1,18 @@
+/* -apple-system-body follows the iPhone's Larger Text setting. */
+:root { --bg: #000; --surface: #000; --text: #fff; --border: #fff; --accent: #ff0; --on-accent: #000; --danger: #ff3b3b; --link: #7fd4ff; --focus: #0ff; color-scheme: dark light; }
+html { font: -apple-system-body; }
+body { font-family: -apple-system, system-ui, sans-serif; line-height: 1.45; margin: 0; padding: env(safe-area-inset-top) 1rem calc(env(safe-area-inset-bottom) + 2rem); background: var(--bg); color: var(--text); overflow-wrap: anywhere; }
+label, summary { display: block; font-weight: 600; margin-top: 1rem; }
+input[type="text"], select, textarea, button, summary { font: inherit; box-sizing: border-box; min-height: 3rem; width: 100%; }
+input[type="text"], select, textarea { background: var(--surface); color: var(--text); border: 2px solid var(--border); border-radius: .5rem; padding: .5rem; }
+button { margin-top: .75rem; border: 2px solid var(--border); border-radius: .5rem; background: var(--accent); color: var(--on-accent); font-weight: 700; padding: .5rem; }
+button.danger { background: var(--danger); color: #fff; }
+button[aria-pressed="false"] { background: var(--surface); color: var(--text); }
+.check { font-weight: 400; }
+.check input { width: 1.5rem; height: 1.5rem; vertical-align: middle; }
+article, .permission { border-top: 2px solid var(--border); margin-top: 1rem; }
+.permission { border: 3px solid var(--accent); border-radius: .5rem; padding: 0 .75rem .75rem; }
+pre { white-space: pre-wrap; }
+a { color: var(--link); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

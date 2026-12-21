@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Agent Remote">
+  <title>Agent Remote</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <p id="announce" class="hidden" role="status" aria-live="polite"></p>
+
+  <form id="pair" hidden>
+    <h1>Pair with your Mac</h1>
+    <label for="code">Pairing code, from Preferences on the Mac</label>
+    <input id="code" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button type="submit">Pair</button>
+  </form>
+
+  <main id="app" hidden>
+    <h1>Agent Remote</h1>
+    <p id="state">Connecting…</p>
+
+    <section id="permissions" aria-label="Permission requests"></section>
+
+    <label for="project">Project</label>
+    <select id="project"></select>
+    <label for="chat">Chat</label>
+    <select id="chat"></select>
+    <button id="new-chat" type="button">New chat</button>
+
+    <section id="messages" aria-label="Conversation"></section>
+
+    <form id="composer">
+      <label for="draft">Message</label>
+      <textarea id="draft" rows="4"></textarea>
+      <button type="submit">Send message</button>
+      <button id="stop" type="button" class="danger" hidden>Stop reply</button>
+    </form>
+
+    <details>
+      <summary>Settings and commands</summary>
+      <div id="options"></div>
+      <label class="check"><input id="auto" type="checkbox"> Approve tool requests automatically (Copilot and Claude Code)</label>
+      <div id="commands"></div>
+      <button id="unpair" type="button">Forget this Mac</button>
+    </details>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

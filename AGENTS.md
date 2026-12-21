@@ -14,6 +14,8 @@ Screen reader users, especially VoiceOver on macOS, and the owner, Jonathan. Acc
 
 - `src/App.tsx` is the whole UI; `src/main.tsx` mounts it; `src/styles.css` is the styling.
 - `src-tauri/src/lib.rs` (commands, spawning and supervising OpenCode) and `main.rs`; config in `src-tauri/tauri.conf.json` and `src-tauri/capabilities/`.
+- `src-tauri/src/remote.rs` (phone remote server), `src-tauri/remote/` (the phone page) and `src/remote.tsx` (what the desktop shares with it). Devices other than this Mac are refused unless the owner turns on local network access.
+- `ios/` is the native iPhone app; `ios/RemoteCore/Sources/RemoteCore/Models.swift` must match what `src/remote.tsx` sends and accepts.
 - `README.md` documents keyboard shortcuts (Right Option + 1-5 focuses Projects, Chats, Conversation, Message, Tools).
 - `dist/`, `node_modules/`, `src-tauri/target/` are generated. Do not edit or commit them.
 

@@ -1,4 +1,5 @@
 mod agent;
+mod remote;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use dirs::home_dir;
@@ -813,6 +814,11 @@ pub fn run() {
         .manage(AppState::new())
         .manage(agent::Agents::default())
         .manage(OpenChats::default())
+        .manage(remote::Remote::default())
+        .setup(|app| {
+            remote::restore(app.handle());
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
@@ -850,7 +856,10 @@ pub fn run() {
             agent::agent_available,
             agent::agent_start,
             agent::agent_send,
-            agent::agent_stop
+            agent::agent_stop,
+            remote::remote_status,
+            remote::remote_configure,
+            remote::remote_publish
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenCode Accessible")
