@@ -1,36 +1,52 @@
 # Agent guide
 
-Read this first if you are an AI coding session (or a new human) working in this repository. Keep it short and current; update it when something here stops being true.
-
-## What this is
-
-OpenCode Accessible: a macOS desktop front end for an existing local OpenCode install. Tauri 2 (Rust) shell with a React 19 + TypeScript + Vite UI. On launch it starts its own loopback-only `opencode serve` with a fresh in-memory password and stops it on exit.
-
-## Who it is for
-
-Screen reader users, especially VoiceOver on macOS, and the owner, Jonathan. Accessibility is the whole point; every change must keep the app fully usable by keyboard and VoiceOver.
-
-## Layout
-
-- `src/App.tsx` is the whole UI; `src/main.tsx` mounts it; `src/styles.css` is the styling.
-- `src-tauri/src/lib.rs` (commands, spawning and supervising OpenCode) and `main.rs`; config in `src-tauri/tauri.conf.json` and `src-tauri/capabilities/`.
-- `src-tauri/src/remote.rs` (phone remote server), `src-tauri/remote/` (the phone page) and `src/remote.tsx` (what the desktop shares with it). Devices other than this Mac are refused unless the owner turns on local network access.
-- `ios/` is the native iPhone app; `ios/RemoteCore/Sources/RemoteCore/Models.swift` must match what `src/remote.tsx` sends and accepts.
-- `README.md` documents keyboard shortcuts (Right Option + 1-5 focuses Projects, Chats, Conversation, Message, Tools).
-- `dist/`, `node_modules/`, `src-tauri/target/` are generated. Do not edit or commit them.
+OpenCode Accessible: a macOS desktop app for coding agents (GitHub Copilot and
+Claude Code over ACP, OpenCode over its local server), built with Tauri 2 (Rust),
+React 19, TypeScript and Vite. A phone remote shows and controls the first window.
+For screen reader users, especially VoiceOver, and the owner, Jonathan.
 
 ## Commands
-
 - `npm install`
-- `npm run tauri dev`: run the app.
-- `npm run build`: type-check (`tsc -b`) and build the web part.
-- `npm run tauri build`: build the `.app` under `src-tauri/target/release/bundle/macos/`.
-- There is no test suite yet. Verify with `npm run build` and `cargo check` in `src-tauri/`.
+- `npm run tauri dev`: run the app
+- `npm run build`: type-check and build the web part
+- `cargo test` (in `src-tauri/`): Rust tests
+- `npm run tauri build`: `.app` in `src-tauri/target/release/bundle/macos/`
+- iPhone app: see `ios/AGENTS.md`
+
+## Layout
+- `src/`: UI (`App.tsx` is the main component); `src/providers/`: agent adapters
+- `src-tauri/src/`: `lib.rs` commands and OpenCode server, `agent.rs` ACP processes,
+  `remote.rs` phone server; `src-tauri/remote/`: phone web page
 
 ## Rules
-
-- Keep the heading structure of the conversation, explicit permission prompts (allow once, always allow, reject), and the Right Option focus chords working.
+- Accessibility is the point: everything stays usable by keyboard and VoiceOver.
+- Keep the conversation's heading structure, the permission prompts (allow once,
+  always allow, reject) and the Right Option focus chords working.
 - Never pre-approve OpenCode permission requests.
-- Markdown from the model is sanitised with DOMPurify; keep it that way.
-- Project instructions are read from and saved only to that project's own `AGENTS.md`.
-- VoiceOver behaviour and the key chords cannot be verified from code alone. Say they need a manual check on a Mac.
+- Sanitise model Markdown with DOMPurify.
+- Project instructions are read from and saved only to that project's `AGENTS.md`.
+- Chat pins, renames and archives stay in this app's settings, not the agents' stores.
+- The phone server refuses other devices unless the owner allows local network access.
+- Phone data changes must match in `src/remote.tsx`, `src/App.tsx` (`useRemote`),
+  `src-tauri/remote/app.js` and `ios/RemoteCore/Sources/RemoteCore/Models.swift`.
+- VoiceOver and key chords can't be verified from code; say they need a manual check.
+- Don't edit or commit `dist/`, `node_modules/` or `src-tauri/target/`.
+
+## Where things are
+- Full spec: `docs/spec.md`
+- Decisions: `docs/decisions.md`
+- Current work: `docs/handoff.md`
+- Plans: `docs/plans/`
+
+## Working rules
+- Before any medium or large change, write a plan to `docs/plans/<short-name>.md`
+  and wait for approval.
+- When a design decision is settled, add a dated entry to `docs/decisions.md` with
+  the reason.
+- At the end of a session, or when asked for a handoff, overwrite `docs/handoff.md`
+  with: current goal, done, in progress, next steps, open questions, files touched.
+- After a change, run the relevant tests or build, and report the result before
+  saying the work is done.
+- Never invent facts about this project. If something is unknown, ask.
+- Never put account, credential, token or personal-workflow rules in this file or
+  any project file.
