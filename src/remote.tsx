@@ -1,9 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { useEffect, useRef, useState } from "react";
+import { safeHtml } from "./markdown";
 import type { ChatMessage, Settings } from "./providers/types";
 
 /** What the phone may ask for. `session` names the chat the phone was looking at. */
@@ -25,7 +24,7 @@ function html(text: string) {
   let found = rendered.get(text);
   if (found === undefined) {
     // Agent headings sit below the phone's h2 message headings. Sanitised here, so the phone never sees raw output.
-    found = DOMPurify.sanitize(marked.parse(text, { async: false }) as string).replace(
+    found = safeHtml(text).replace(
       /<(\/?)h([1-6])(?=[\s>])/g,
       (_, slash: string, level: string) => `<${slash}h${Math.min(6, Number(level) + 2)}`,
     );

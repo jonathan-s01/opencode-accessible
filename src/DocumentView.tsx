@@ -1,7 +1,6 @@
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { useEffect, useMemo, useRef } from "react";
 import type { KeyboardEvent } from "react";
+import { safeHtml } from "./markdown";
 import { useReadingKeys } from "./reading";
 
 export type Doc = { path: string; name: string; text: string; saved: string; editing: boolean; readOnly?: boolean };
@@ -25,7 +24,7 @@ export function DocumentView({
   const placed = useRef(false);
   const readingKey = useReadingKeys(root, placed, onNotice, onOpenLink);
   const markdown = /\.(md|markdown)$/i.test(doc.path);
-  const html = useMemo(() => (markdown ? DOMPurify.sanitize(marked.parse(doc.text, { async: false }) as string) : ""), [doc.text, markdown]);
+  const html = useMemo(() => (markdown ? safeHtml(doc.text) : ""), [doc.text, markdown]);
 
   // Switching mode moves focus to the new control so the user is not left on a hidden one.
   const wasEditing = useRef(doc.editing);

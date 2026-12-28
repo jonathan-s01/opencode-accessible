@@ -138,6 +138,14 @@ export default function App() {
   const directory = project?.directory ?? "";
 
   const subscribe = useCallback((listener: () => void) => provider?.subscribe(listener) ?? noop, [provider]);
+  // The old project's chat is let go at once, so it is never opened or sent to in the new project.
+  function selectProject(key: string) {
+    if (key !== selectedProject) {
+      setSessions([]);
+      setSelectedSession("");
+    }
+    setSelectedProject(key);
+  }
   const state = useSyncExternalStore(subscribe, () =>
     provider && selectedSession ? provider.getState(selectedSession) : emptySessionState,
   );
@@ -249,13 +257,14 @@ export default function App() {
     list()
       .then((next) => {
         if (!active) return;
-        setSessions(next);
+        // A chat created while the list was loading may not be in it yet.
+        setSessions((current) => [...current.filter((item) => !next.some((entry) => entry.id === item.id)), ...next]);
         const wanted = startupChat.current;
         if (wanted && next.some((item) => item.id === wanted)) {
           startupChat.current = "";
           setSelectedSession(wanted);
           setPendingOpen(wanted);
-        } else setSelectedSession((current) => (next.some((item) => item.id === current) ? current : next[0]?.id ?? ""));
+        } else setSelectedSession((current) => current || (next[0]?.id ?? ""));
         setStatus(`${next.length} ${next.length === 1 ? "chat" : "chats"}.`);
       })
       .catch((error: unknown) => active && setStatus(String(error)));
@@ -297,13 +306,16 @@ export default function App() {
     return () => window.cancelAnimationFrame(frame);
   }, [state.busy]);
 
-  const wasBusy = useRef(false);
+  const wasBusy = useRef({ chat: "", busy: false });
   useEffect(() => {
-    if (state.busy !== wasBusy.current) {
-      const name = provider?.name ?? "Agent";
-      if (state.busy) setAnnouncement(`${name} is working.`);
-      else setAnnouncement("Response done.");
-      wasBusy.current = state.busy;
+    const before = wasBusy.current;
+    const chat = `${provider?.id}:${selectedSession}`;
+    wasBusy.current = { chat, busy: state.busy };
+    if (state.busy && !(before.busy && before.chat === chat)) setAnnouncement(`${provider?.name ?? "Agent"} is working.`);
+    // Moving from a working chat to a quiet one is not a finished reply.
+    else if (!state.busy && before.busy && before.chat === chat) {
+      setAnnouncement(state.failed ? "The reply failed." : "Response done.");
+      setStatus((current) => (current === "Stopping…" ? "Stopped." : current));
     }
     if (!state.busy) {
       setElapsed(0);
@@ -316,20 +328,20 @@ export default function App() {
       if (seconds > 0 && seconds % 30 === 0) setAnnouncement(`Still working, ${seconds} seconds.`);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [state.busy, provider, setAnnouncement]);
+  }, [state.busy, provider, selectedSession, setAnnouncement]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const lastPermissionCount = useRef(0);
+  const knownPermissions = useRef<string[]>([]);
   useEffect(() => {
-    if (state.permissions.length > lastPermissionCount.current) {
+    if (state.permissions.some((item) => !knownPermissions.current.includes(item.id))) {
       setAnnouncement(`Permission needed: ${state.permissions.at(-1)?.title}. Open Tools, Permission requests to answer.`);
     }
-    lastPermissionCount.current = state.permissions.length;
+    knownPermissions.current = state.permissions.map((item) => item.id);
   }, [state.permissions]);
 
   const stop = useCallback(() => {
     if (provider && selectedSession && state.busy && provider.supportsCancel) {
-      void provider.cancel(selectedSession);
       setStatus("Stopping…");
+      provider.cancel(selectedSession).catch((error: unknown) => setStatus(`Could not stop the reply: ${String(error)}`));
     }
   }, [provider, selectedSession, state.busy]);
 
@@ -572,6 +584,11 @@ export default function App() {
     }
   }
 
+  /** A chat that leaves its place in the tree takes focus with it; put focus back, unless the user has moved on. */
+  function keepChatFocus(id: string) {
+    if (document.activeElement?.closest('[data-region="chats"]')) sessionTree.current?.focusChat(id);
+  }
+
   async function deleteChat(item: SessionInfo) {
     if (!provider) return;
     const id = item.id;
@@ -580,6 +597,7 @@ export default function App() {
       setSessions((current) => current.filter((entry) => entry.id !== id));
       setSelectedSession((current) => (current === id ? "" : current));
       patchChat(id, forget);
+      keepChatFocus(id);
     };
     try {
       if (provider.id === "claude") {
@@ -588,6 +606,7 @@ export default function App() {
           setAnnouncement("Moved the chat's transcript to the Trash.");
         } else {
           patchChat(id, { hidden: true });
+          keepChatFocus(id);
           setAnnouncement("No transcript file was found, so the chat is hidden in this app instead.");
         }
       } else if (provider.deleteSession) {
@@ -597,10 +616,12 @@ export default function App() {
           setAnnouncement("Chat deleted.");
         } catch (error) {
           patchChat(id, { hidden: true });
+          keepChatFocus(id);
           setAnnouncement(`${provider.name} could not delete the chat (${String(error)}), so it is hidden in this app instead.`);
         }
       } else {
         patchChat(id, { hidden: true });
+        keepChatFocus(id);
         setAnnouncement(`Chat hidden in this app. ${provider.name}'s own copy is unchanged. Unhide it from the Archived chats group.`);
       }
       deleteTone(true);
@@ -649,7 +670,7 @@ export default function App() {
       const saved = await invoke<Project>("save_project", { directory: picked, provider: newFolderProvider });
       const target = providers[saved.provider];
       setProjects((current) => sortProjects([...current.filter((item) => projectKey(item) !== projectKey(saved)), saved]));
-      setSelectedProject(projectKey(saved));
+      selectProject(projectKey(saved));
       setStatus(`${saved.name} ${verb}. Creating its first chat…`);
       await target.connect();
       addSession(await target.createSession(saved.directory));
@@ -753,6 +774,9 @@ export default function App() {
 
   async function answerPermission(permissionId: string, choiceId: string, name: string) {
     if (!provider || !selectedSession) return;
+    // The pressed button goes away with its request, so move to the tab that says how many are left.
+    const pressed = document.activeElement?.closest(".permission-card");
+    if (pressed) toolsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
     try {
       await provider.respondPermission(selectedSession, permissionId, choiceId);
       setStatus(`${name}.`);
@@ -839,7 +863,11 @@ export default function App() {
   async function openTarget(raw: string) {
     if (/^https?:\/\//i.test(raw)) return openExternal(raw, "link");
     try {
-      const path = await invoke<string>("resolve_path", { raw, base: directory });
+      // Links in Markdown arrive percent-encoded ("My%20notes.md").
+      const path = await invoke<string>("resolve_path", { raw, base: directory }).catch((error: unknown) => {
+        if (!/%[0-9a-f]{2}/i.test(raw)) throw error;
+        return invoke<string>("resolve_path", { raw: decodeURIComponent(raw), base: directory });
+      });
       const kind = /\.pdf$/i.test(path) ? "pdf" : /\.(md|markdown)$/i.test(path) ? "markdown" : "other";
       if (!textExtensions.test(path) || (kind === "markdown" && openers.markdown)) return openExternal(path, kind);
       const existing = docs.find((doc) => doc.path === path);
@@ -918,7 +946,7 @@ export default function App() {
     if ("session" in command && command.session !== selectedSession) return setStatus("The chat changed on the Mac. Try again.");
     switch (command.type) {
       case "project":
-        if (projects.some((item) => projectKey(item) === command.id)) setSelectedProject(command.id);
+        if (projects.some((item) => projectKey(item) === command.id)) selectProject(command.id);
         break;
       case "chat":
         if (sessions.some((item) => item.id === command.id)) openChat(command.id);
@@ -927,6 +955,8 @@ export default function App() {
         void createChat();
         break;
       case "send":
+        // The phone only sees `status`, so say there why nothing was sent.
+        if (state.busy) return setStatus(`Not sent: ${providerName} is still working.`);
         void deliver(command.text.trim(), () => setDraft((current) => current || command.text));
         break;
       case "stop":
@@ -1026,7 +1056,7 @@ export default function App() {
               id="project-list"
               size={Math.max(3, Math.min(7, projects.length || 3))}
               value={selectedProject}
-              onChange={(event) => setSelectedProject(event.target.value)}
+              onChange={(event) => selectProject(event.target.value)}
             >
               {projects.length === 0 && <option value="">No projects yet</option>}
               {projects.map((item) => (

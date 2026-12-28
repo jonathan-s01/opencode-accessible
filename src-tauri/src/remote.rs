@@ -71,13 +71,30 @@ fn reply(request: Request, status: u16, kind: &str, body: impl Into<Vec<u8>>) {
         .with_header(header("Referrer-Policy", "no-referrer"))
         .with_header(header(
             "Content-Security-Policy",
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
         ));
     let _ = request.respond(response);
 }
 
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Why the owner's settings refuse this connection, if they do.
+fn refusal(config: &Config, local: bool) -> Option<(u16, &'static str)> {
+    if !config.enabled {
+        Some((503, "Phone remote is turned off on the Mac."))
+    } else if !local && !config.lan {
+        Some((403, "Connections from the local network are turned off on the Mac."))
+    } else {
+        None
+    }
+}
+
+fn has_code(request: &Request, config: &Config) -> bool {
+    let expected = format!("Bearer {}", config.code);
+    !config.code.is_empty()
+        && request.headers().iter().any(|h| h.field.equiv("Authorization") && same(h.value.as_str(), &expected))
 }
 
 fn handle(mut request: Request, shared: &Shared, forward: &Forward) {
@@ -87,12 +104,9 @@ fn handle(mut request: Request, shared: &Shared, forward: &Forward) {
         Ok(inner) => inner.config.clone(),
         Err(_) => return,
     };
-    if !config.enabled {
-        return reply(request, 503, "text/plain", "Phone remote is turned off on the Mac.");
-    }
     let local = request.remote_addr().is_some_and(|peer| peer.ip().is_loopback());
-    if !local && !config.lan {
-        return reply(request, 403, "text/plain", "Connections from the local network are turned off on the Mac.");
+    if let Some((status, reason)) = refusal(&config, local) {
+        return reply(request, status, "text/plain", reason);
     }
     if request.method() == &Method::Get {
         let file = match path {
@@ -106,10 +120,7 @@ fn handle(mut request: Request, shared: &Shared, forward: &Forward) {
             return reply(request, 200, kind, body);
         }
     }
-    let expected = format!("Bearer {}", config.code);
-    let allowed = !config.code.is_empty()
-        && request.headers().iter().any(|h| h.field.equiv("Authorization") && same(h.value.as_str(), &expected));
-    if !allowed {
+    if !has_code(&request, &config) {
         thread::sleep(Duration::from_millis(500));
         return reply(request, 401, "text/plain", "Wrong or missing pairing code.");
     }
@@ -119,6 +130,13 @@ fn handle(mut request: Request, shared: &Shared, forward: &Forward) {
             let Ok(inner) = shared.inner.lock() else { return };
             // Wait until the Mac has something newer. A version mismatch also covers an app restart.
             let Ok((inner, _)) = shared.changed.wait_timeout_while(inner, LONG_POLL, |i| i.version == since) else { return };
+            // The owner may have turned the remote off, or replaced the code, while this request was waiting.
+            let refused = refusal(&inner.config, local)
+                .or_else(|| (!has_code(&request, &inner.config)).then_some((401, "Wrong or missing pairing code.")));
+            if let Some((status, reason)) = refused {
+                drop(inner);
+                return reply(request, status, "text/plain", reason);
+            }
             let body = serde_json::json!({ "version": inner.version, "state": inner.snapshot }).to_string();
             drop(inner);
             reply(request, 200, "application/json", body);
@@ -271,5 +289,33 @@ mod tests {
 
         shared.inner.lock().unwrap().config.enabled = false;
         assert!(get("Authorization: Bearer abc\r\n").starts_with("HTTP/1.1 503"));
+    }
+
+    #[test]
+    fn a_waiting_phone_gets_nothing_after_its_code_is_replaced() {
+        let shared = Arc::new(Shared::default());
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner.config = Config { enabled: true, code: "old".into(), lan: false };
+            inner.version = 1;
+        }
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        serve(server, shared.clone(), Box::new(|_| true));
+
+        let waiting = thread::spawn(move || {
+            ask(port, "GET /api/state?since=1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer old\r\nConnection: close\r\n\r\n")
+        });
+        thread::sleep(Duration::from_millis(300));
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner.config.code = "new".into();
+            inner.snapshot = Value::String("secret".into());
+            inner.version = 2;
+        }
+        shared.changed.notify_all();
+        let answer = waiting.join().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert!(!answer.contains("secret"));
     }
 }

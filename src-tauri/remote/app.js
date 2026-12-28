@@ -5,6 +5,7 @@ let state = null;
 let version = 0;
 let run = 0;
 const shown = new Map();
+let answered = false;
 
 function announce(text) {
   $("announce").textContent = "";
@@ -57,6 +58,20 @@ function block(data) {
   return el("pre", data.text);
 }
 
+/** Loose text between elements can't be matched up by `updateHtml`, so such a reply is rebuilt. */
+const loose = (node) => [...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
+
+/** Swap only the paragraphs that changed, so VoiceOver keeps its place in a reply that is still arriving. */
+function updateHtml(node, html) {
+  const next = [...el("div", "", { innerHTML: html }).children];
+  next.forEach((child, i) => {
+    const old = node.children[i];
+    if (!old) node.append(child);
+    else if (old.outerHTML !== child.outerHTML) old.replaceWith(child);
+  });
+  while (node.children.length > next.length) node.lastElementChild.remove();
+}
+
 function renderMessages(messages, agent) {
   const list = $("messages");
   const nodes = messages.map((message) => {
@@ -71,6 +86,12 @@ function renderMessages(messages, agent) {
       const text = JSON.stringify(data);
       if (old && old.dataset.data === text) return;
       const next = block(data);
+      if (old && data.type === "html" && old.dataset.type === "html" && !loose(old) && !loose(next)) {
+        updateHtml(old, data.html);
+        old.dataset.data = text;
+        return;
+      }
+      next.dataset.type = data.type;
       next.dataset.data = text;
       if (old) {
         if (next.tagName === "DETAILS") next.open = old.open;
@@ -100,10 +121,16 @@ function render(next) {
       const card = el("div", "", { className: "permission" });
       card.append(el("h2", `Permission needed: ${request.title}`), el("pre", request.detail || ""));
       for (const choice of request.choices) {
-        card.append(el("button", choice.name, { type: "button", className: choice.kind.startsWith("reject") ? "danger" : "", onclick: () => send({ type: "permission", session: next.chat, id: request.id, choice: choice.id }) }));
+        card.append(el("button", choice.name, { type: "button", className: choice.kind.startsWith("reject") ? "danger" : "", onclick: async () => {
+          answered = true;
+          if (!(await send({ type: "permission", session: next.chat, id: request.id, choice: choice.id }))) answered = false;
+        } }));
       }
       return card;
     }));
+    // The pressed button is gone, so continue from the line that says what the agent is doing.
+    if (answered) $("state").focus();
+    answered = false;
   }
   if (changed("options", [next.options, next.chat])) {
     $("options").replaceChildren(...next.options.flatMap((option) => {
@@ -131,6 +158,7 @@ function showPairing(message) {
   run++;
   $("app").hidden = true;
   $("pair").hidden = false;
+  $("code").focus();
   if (message) announce(message);
 }
 
@@ -154,6 +182,7 @@ async function poll() {
     } catch {
       if (!lost) announce("Lost the connection to the Mac.");
       lost = true;
+      version = 0; // ask for everything again, so this warning is replaced as soon as the Mac answers
       $("state").textContent = "Cannot reach the Mac. Check that it is awake, the app is open and Tailscale is on. What you see may be out of date.";
       await new Promise((resolve) => setTimeout(resolve, 3000));
     }
@@ -166,6 +195,7 @@ $("pair").onsubmit = (event) => {
   localStorage.setItem("code", code);
   version = 0;
   poll();
+  $("top").focus();
 };
 $("unpair").onclick = () => {
   localStorage.removeItem("code");
