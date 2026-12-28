@@ -18,7 +18,8 @@
         "minWidth": 760,
         "minHeight": 560,
         "backgroundColor": "#111827",
-        "tabbingIdentifier": "opencode-accessible"
+        "tabbingIdentifier": "opencode-accessible",
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {

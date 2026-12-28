@@ -144,16 +144,19 @@ export function ChatTree({
     });
   }
 
+  /** Focuses a chat, or the current one when that chat has gone, for example into the collapsed archive. */
+  function focusChat(id: string) {
+    window.requestAnimationFrame(() => {
+      const target = tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`);
+      (target ?? tree.current?.querySelector<HTMLElement>('[tabindex="0"]'))?.focus();
+    });
+  }
+
   useImperativeHandle(ref, () => ({
     focus() {
       tree.current?.querySelector<HTMLElement>('[tabindex="0"]')?.focus();
     },
-    focusChat(id: string) {
-      window.requestAnimationFrame(() => {
-        const target = tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`);
-        (target ?? tree.current?.querySelector<HTMLElement>('[tabindex="0"]'))?.focus();
-      });
-    },
+    focusChat,
   }));
 
   function openMenu(node: TreeNode, point?: { x: number; y: number }) {
@@ -168,7 +171,7 @@ export function ChatTree({
   function closeMenu(returnFocus: boolean) {
     const id = menu?.id;
     setMenu(null);
-    if (returnFocus && id) window.requestAnimationFrame(() => tree.current?.querySelector<HTMLElement>(`[data-node="${CSS.escape(id)}"]`)?.focus());
+    if (returnFocus && id) focusChat(id);
   }
 
   useEffect(() => {
@@ -178,10 +181,11 @@ export function ChatTree({
       if (!menuRef.current?.contains(event.target as globalThis.Node)) setMenu(null);
     };
     window.addEventListener("pointerdown", away, true);
-    window.addEventListener("blur", away);
+    const blur = () => closeMenu(true);
+    window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("blur", away);
+      window.removeEventListener("blur", blur);
     };
   }, [menu]);
 

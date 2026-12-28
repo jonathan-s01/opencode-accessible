@@ -21,6 +21,7 @@ type SessionMeta = {
   lastChunk: "user" | "assistant" | null;
   legacy: Set<string>;
   waiting: Map<string, (response: Json) => void>;
+  loading?: Promise<void>;
 };
 
 export type AcpAgentConfig = {
@@ -235,6 +236,12 @@ export class AcpProvider extends SessionStore implements Provider {
     await this.connect();
     const meta = this.metaFor(sessionId, directory);
     if (this.getState(sessionId).loaded) return;
+    // Coming back to a chat that is still loading must not load it twice, which would repeat its messages.
+    meta.loading ??= this.load(directory, sessionId, meta).finally(() => (meta.loading = undefined));
+    return meta.loading;
+  }
+
+  private async load(directory: string, sessionId: string, meta: SessionMeta) {
     meta.lastChunk = null;
     this.update(sessionId, (state) => ({ ...state, messages: [], subagents: [], loaded: false }));
     const result: Json = await this.client.request("session/load", { sessionId, cwd: directory, mcpServers: [] });
@@ -246,6 +253,14 @@ export class AcpProvider extends SessionStore implements Provider {
 
   async send(directory: string, sessionId: string, text: string) {
     const meta = this.metaFor(sessionId, directory);
+    this.update(sessionId, (state) => ({ ...state, busy: true, failed: false }));
+    try {
+      // The agent may have stopped since this chat was opened; this starts it again and reloads the chat.
+      await this.openSession(directory, sessionId);
+    } catch (error) {
+      this.update(sessionId, (state) => ({ ...state, busy: false, failed: true }));
+      throw error;
+    }
     const user: ChatMessage = {
       id: nextId("user"),
       role: "user",

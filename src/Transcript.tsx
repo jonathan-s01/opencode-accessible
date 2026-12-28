@@ -1,7 +1,6 @@
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import { memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, Ref } from "react";
+import { safeHtml } from "./markdown";
 import { useReadingKeys } from "./reading";
 import type { Block, ChatMessage, Settings } from "./providers/types";
 
@@ -65,7 +64,7 @@ function MarkdownBlock({ text }: { text: string }) {
     const element = ref.current;
     if (!element) return;
     // Message headings are h3, so the agent's own headings nest beneath them.
-    const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string).replace(
+    const html = safeHtml(text).replace(
       /<(\/?)h([1-6])(?=[\s>])/g,
       (_, slash: string, level: string) => `<${slash}h${Math.min(6, Number(level) + 3)}`,
     );

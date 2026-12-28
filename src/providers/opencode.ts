@@ -20,6 +20,15 @@ function formatValue(value: unknown): string {
   }
 }
 
+/** What a tool returned, or why it failed, or else what it was asked to do. */
+function toolDetail(state: Json): unknown {
+  const output = (Array.isArray(state?.content) ? state.content : [])
+    .map((item: Json) => (item?.type === "text" ? item.text : item?.name ? `File: ${item.name}` : ""))
+    .filter(Boolean)
+    .join("\n");
+  return [state?.error?.message, output].filter(Boolean).join("\n") || (state?.title ?? state?.output ?? state?.input);
+}
+
 function toBlocks(message: Json): Block[] {
   const blocks: Block[] = [];
   if (typeof message.text === "string" && message.text) blocks.push({ type: "text", text: message.text });
@@ -30,11 +39,11 @@ function toBlocks(message: Json): Block[] {
       blocks.push({ type: "text", text: part.text });
     } else if (type === "tool") {
       const state = part.state as Json | undefined;
-      const detail = state?.title ?? state?.output ?? state?.input;
+      const detail = toolDetail(state);
       blocks.push({
         type: "tool",
         id: String(part.id ?? part.callID ?? index),
-        title: String(part.tool ?? "Tool"),
+        title: String(part.name ?? part.tool ?? "Tool"),
         status: String(state?.status ?? "activity"),
         detail: detail == null ? undefined : formatValue(detail),
       });
@@ -47,6 +56,8 @@ function toBlocks(message: Json): Block[] {
       if (summary != null) blocks.push({ type: "note", text: formatValue(summary) });
     }
   });
+  // Stopping a reply is also reported as an error; the turn's own "Stopped." covers that.
+  if (message.error?.message && message.error.type !== "aborted") blocks.push({ type: "note", text: `Error: ${message.error.message}` });
   return blocks;
 }
 
@@ -61,7 +72,19 @@ function toChatMessage(message: Json, index: number): ChatMessage {
   };
 }
 
-type Meta = { directory: string; agent?: string; model?: { id: string; providerID: string }; timer?: ReturnType<typeof setInterval> };
+/** OpenCode's list also holds bookkeeping, such as model switches and the end of each turn; only what was said is shown. */
+export function toChatMessages(raw: Json[]): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  raw.forEach((item, index) => {
+    const kind = item.info?.role ?? item.type;
+    const last = messages.at(-1);
+    if (kind === "user" || kind === "assistant") messages.push(toChatMessage(item, index));
+    else if (kind === "idle" && item.outcome === "interrupted" && last?.role === "assistant") last.blocks.push({ type: "note", text: "Stopped." });
+  });
+  return messages;
+}
+
+type Meta = { directory: string; agent?: string; model?: { id: string; providerID: string }; timer?: ReturnType<typeof setInterval>; open?: boolean; prompting?: boolean; sendFailed?: boolean; asked: number; shown: number };
 
 export class OpenCodeProvider extends SessionStore implements Provider {
   readonly id = "opencode";
@@ -97,7 +120,7 @@ export class OpenCodeProvider extends SessionStore implements Provider {
   private remember(session: Json, directory: string): SessionInfo {
     const id = String(session.id);
     const existing = this.meta.get(id);
-    this.meta.set(id, { ...existing, directory, agent: session.agent ?? existing?.agent, model: session.model ?? existing?.model });
+    this.meta.set(id, { asked: 0, shown: 0, ...existing, directory, agent: session.agent ?? existing?.agent, model: session.model ?? existing?.model });
     return {
       id,
       title: session.title || "Untitled chat",
@@ -121,9 +144,21 @@ export class OpenCodeProvider extends SessionStore implements Provider {
   }
 
   private async refresh(sessionId: string) {
-    const response = await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}/message?limit=200&order=asc`);
-    const incoming = (dataOf<Json[]>(response) ?? []).filter((message) => message.info || message.id).map(toChatMessage);
+    const meta = this.metaFor(sessionId);
+    const turn = ++meta.asked;
+    // Asked first, so a turn that ends while the rest loads is seen as finished only once its last message is here.
+    const active = dataOf<Json>(await this.request<unknown>("/api/session/active")) ?? {};
+    // The server returns at most 200, so ask for the newest and put them back in order.
+    const response = await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}/message?limit=200&order=desc`);
+    const newestFirst = (dataOf<Json[]>(response) ?? []).filter((message) => message.info || message.id);
+    const incoming = toChatMessages([...newestFirst].reverse());
     const permissions = dataOf<Json[]>(await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}/permission`)) ?? [];
+    // A slower, older answer must not replace a newer one.
+    if (turn <= meta.shown) return;
+    meta.shown = turn;
+    const busy = !!meta.prompting || sessionId in active;
+    const lastTurn = newestFirst.find((message) => message.type === "idle" || message.type === "user");
+    const failed = !busy && (!!meta.sendFailed || lastTurn?.outcome === "failed");
     this.update(sessionId, (state) => {
       const previous = new Map(state.messages.map((message) => [message.id, message]));
       const messages = incoming.map((message) => {
@@ -141,8 +176,21 @@ export class OpenCodeProvider extends SessionStore implements Provider {
           { id: "reject", name: "Reject", kind: "reject_once" },
         ],
       }));
-      return { ...state, messages: same ? state.messages : messages, permissions: requests, loaded: true };
+      return { ...state, messages: same ? state.messages : messages, permissions: requests, busy, failed, loaded: true };
     });
+    // A chat that is no longer on screen is followed only until its reply ends.
+    if (!meta.open && !busy) this.stopPolling(meta);
+  }
+
+  private metaFor(sessionId: string, directory = ""): Meta {
+    let meta = this.meta.get(sessionId);
+    if (!meta) this.meta.set(sessionId, (meta = { directory, asked: 0, shown: 0 }));
+    return meta;
+  }
+
+  private stopPolling(meta: Meta) {
+    if (meta.timer) clearInterval(meta.timer);
+    meta.timer = undefined;
   }
 
   private async loadOptions(sessionId: string, directory: string) {
@@ -180,39 +228,53 @@ export class OpenCodeProvider extends SessionStore implements Provider {
 
   async openSession(directory: string, sessionId: string) {
     await this.connect();
-    const meta = this.meta.get(sessionId) ?? { directory };
-    this.meta.set(sessionId, meta);
-    if (meta.timer) clearInterval(meta.timer);
+    const meta = this.metaFor(sessionId, directory);
+    meta.open = true;
+    this.stopPolling(meta);
     await Promise.all([this.refresh(sessionId), this.loadOptions(sessionId, directory).catch(() => undefined)]);
+    this.stopPolling(meta);
     meta.timer = setInterval(() => void this.refresh(sessionId).catch(() => undefined), 1800);
   }
 
   closeSession(sessionId: string) {
-    const meta = this.meta.get(sessionId);
-    if (meta?.timer) clearInterval(meta.timer);
-    if (meta) meta.timer = undefined;
+    const meta = this.metaFor(sessionId);
+    meta.open = false;
+    if (!this.getState(sessionId).busy) this.stopPolling(meta);
   }
 
   async deleteSession(sessionId: string) {
     await this.request(`/api/session/${encodeURIComponent(sessionId)}`, "DELETE");
+    const meta = this.metaFor(sessionId);
+    meta.open = false;
+    this.stopPolling(meta);
   }
 
   async send(_directory: string, sessionId: string, text: string) {
+    const meta = this.metaFor(sessionId);
+    meta.prompting = true;
+    meta.sendFailed = false;
     this.update(sessionId, (state) => ({ ...state, busy: true, failed: false }));
     try {
+      // Answers once the message is queued; from then on `refresh` tells when the reply has ended.
       await this.request(`/api/session/${encodeURIComponent(sessionId)}/prompt`, "POST", { text });
-      await this.refresh(sessionId);
     } catch (error) {
-      this.update(sessionId, (state) => ({ ...state, failed: true }));
+      meta.prompting = false;
+      meta.sendFailed = true;
+      this.update(sessionId, (state) => ({ ...state, busy: false, failed: true }));
       throw error;
-    } finally {
-      this.update(sessionId, (state) => ({ ...state, busy: false }));
     }
+    meta.prompting = false;
+    meta.shown = meta.asked; // answers asked for before the message was queued would say nothing is running
+    // The message is on its way, so a failed look at the chat is not a failed send; polling tries again.
+    await this.refresh(sessionId).catch(() => undefined);
   }
 
-  readonly supportsCancel = false;
+  readonly supportsCancel = true;
 
-  async cancel() {}
+  async cancel(sessionId: string) {
+    await this.request(`/api/session/${encodeURIComponent(sessionId)}/interrupt`, "POST");
+    await this.refresh(sessionId).catch(() => undefined);
+  }
 
   async setOption(sessionId: string, optionId: string, value: string) {
     const meta = this.meta.get(sessionId);

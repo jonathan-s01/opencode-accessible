@@ -223,7 +223,8 @@ fn start_server(state: &AppState) -> Result<String, String> {
     }
 }
 
-#[tauri::command]
+// Waits for OpenCode to start, so it must not run on the main thread, which would freeze the window.
+#[tauri::command(async)]
 fn ensure_server(state: State<'_, AppState>) -> Result<String, String> {
     start_server(&state)
 }
